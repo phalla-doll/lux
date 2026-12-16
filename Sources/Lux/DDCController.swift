@@ -2,6 +2,7 @@ import CoreFoundation
 import CoreGraphics
 import Foundation
 import IOKit
+import LuxCore
 
 /// Low-level Apple Silicon DDC/CI transport over `DCPAVServiceProxy` (`IOAVService` I2C).
 final class DDCService: @unchecked Sendable {
@@ -9,10 +10,6 @@ final class DDCService: @unchecked Sendable {
     private typealias CreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
     private typealias ReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
     private typealias WriteI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
-
-    private static let ddcChipAddress: UInt32 = 0x37
-    private static let ddcDataAddress: UInt32 = 0x51
-    private static let vcpBrightness: UInt8 = 0x10
 
     private static let symbols: (
         create: CreateWithServiceFn,
@@ -84,7 +81,7 @@ final class DDCService: @unchecked Sendable {
                 continue
             }
 
-            let tag = extractDispTag(from: path)
+            let tag = DDCPacket.extractDisplayTag(from: path)
             candidates.append((DDCService(avService: av, registryPath: path), tag))
         }
 
@@ -95,7 +92,7 @@ final class DDCService: @unchecked Sendable {
         // Pass 1: Exact match via IODisplayLocation controller tag (e.g. "dispext1")
         for displayID in externalDisplays {
             guard let ioLocation = PrivateDisplayBridge.ioDisplayLocation(for: displayID),
-                  let displayTag = extractDispTag(from: ioLocation) else {
+                  let displayTag = DDCPacket.extractDisplayTag(from: ioLocation) else {
                 continue
             }
             if let idx = candidates.indices.first(where: { !usedIndices.contains($0) && candidates[$0].dispTag == displayTag }) {
@@ -116,9 +113,9 @@ final class DDCService: @unchecked Sendable {
     }
 
     /// Reads current and maximum hardware brightness (VCP `0x10`).
-    func readBrightness() -> (current: Int, max: Int)? {
+    func readBrightness() -> DDCPacket.VCPReading? {
         queue.sync {
-            readVCP(Self.vcpBrightness)
+            readVCP(DDCPacket.vcpBrightness)
         }
     }
 
@@ -149,7 +146,7 @@ final class DDCService: @unchecked Sendable {
                 self.lock.unlock()
 
                 if let target = next {
-                    _ = self.writeVCP(Self.vcpBrightness, value: target)
+                    _ = self.writeVCP(DDCPacket.vcpBrightness, value: target)
                     // Pace consecutive I2C writes so the monitor's MCU never drops packets
                     usleep(28_000)
                 }
@@ -162,40 +159,36 @@ final class DDCService: @unchecked Sendable {
     func writeBrightnessSync(_ value: Int) -> Bool {
         let clamped = UInt16(max(0, min(65535, value)))
         return queue.sync {
-            writeVCP(Self.vcpBrightness, value: clamped)
+            writeVCP(DDCPacket.vcpBrightness, value: clamped)
         }
     }
 
     // MARK: - Private I2C Helpers
 
-    private func readVCP(_ code: UInt8) -> (current: Int, max: Int)? {
+    private func readVCP(_ code: UInt8) -> DDCPacket.VCPReading? {
         guard let symbols = Self.symbols else { return nil }
 
-        var send: [UInt8] = [0x82, 0x01, code, 0]
-        send[3] = 0x6E ^ 0x51 ^ send[0] ^ send[1] ^ send[2]
+        var send = DDCPacket.makeGetVCP(code: code)
         var recv = [UInt8](repeating: 0, count: 12)
 
         for _ in 0..<3 {
             let wr = send.withUnsafeMutableBytes { buf in
-                symbols.write(avService, Self.ddcChipAddress, Self.ddcDataAddress, buf.baseAddress!, UInt32(buf.count))
+                symbols.write(
+                    avService,
+                    DDCPacket.chipAddress,
+                    UInt32(DDCPacket.hostAddressByte),
+                    buf.baseAddress!,
+                    UInt32(buf.count)
+                )
             }
             usleep(45_000)
 
             if wr == kIOReturnSuccess {
                 let rd = recv.withUnsafeMutableBytes { buf in
-                    symbols.read(avService, Self.ddcChipAddress, 0x00, buf.baseAddress!, 11)
+                    symbols.read(avService, DDCPacket.chipAddress, 0x00, buf.baseAddress!, 11)
                 }
-                if rd == kIOReturnSuccess && recv[2] == 0x02 && recv[3] == 0x00 && recv[4] == code {
-                    // Verify DDC/CI reply checksum (source addr 0x50 XOR bytes 0..9)
-                    var checksum: UInt8 = 0x50
-                    for i in 0..<10 {
-                        checksum ^= recv[i]
-                    }
-                    if checksum == recv[10] {
-                        let maxVal = (Int(recv[6]) << 8) | Int(recv[7])
-                        let curVal = (Int(recv[8]) << 8) | Int(recv[9])
-                        return (current: curVal, max: max(1, maxVal))
-                    }
+                if rd == kIOReturnSuccess, let reading = DDCPacket.parseVCPReply(recv, expectedCode: code) {
+                    return reading
                 }
             }
             usleep(40_000)
@@ -206,14 +199,17 @@ final class DDCService: @unchecked Sendable {
     private func writeVCP(_ code: UInt8, value: UInt16) -> Bool {
         guard let symbols = Self.symbols else { return false }
 
-        let hi = UInt8((value >> 8) & 0xFF)
-        let lo = UInt8(value & 0xFF)
-        var send: [UInt8] = [0x84, 0x03, code, hi, lo, 0]
-        send[5] = 0x6E ^ 0x51 ^ send[0] ^ send[1] ^ send[2] ^ send[3] ^ send[4]
+        var send = DDCPacket.makeSetVCP(code: code, value: value)
 
         for attempt in 0..<2 {
             let wr = send.withUnsafeMutableBytes { buf in
-                symbols.write(avService, Self.ddcChipAddress, Self.ddcDataAddress, buf.baseAddress!, UInt32(buf.count))
+                symbols.write(
+                    avService,
+                    DDCPacket.chipAddress,
+                    UInt32(DDCPacket.hostAddressByte),
+                    buf.baseAddress!,
+                    UInt32(buf.count)
+                )
             }
             if wr == kIOReturnSuccess {
                 return true
@@ -223,14 +219,5 @@ final class DDCService: @unchecked Sendable {
             }
         }
         return false
-    }
-
-    private static func extractDispTag(from path: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"disp(?:ext)?\d+"#),
-              let match = regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)),
-              let range = Range(match.range, in: path) else {
-            return nil
-        }
-        return String(path[range])
     }
 }

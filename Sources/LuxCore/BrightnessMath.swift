@@ -1,0 +1,44 @@
+import CoreGraphics
+import Foundation
+
+/// Pure brightness stepping, clamping, and screen-coordinate math.
+public enum BrightnessMath: Sendable {
+    /// Computes the next hardware brightness value for a key press (`direction`: `+1` or `-1`).
+    public static func steppedBrightness(
+        current: Int,
+        max maxValue: Int,
+        direction: Int,
+        fine: Bool
+    ) -> Int {
+        guard maxValue > 0, direction != 0 else { return max(0, current) }
+        let stepDivisor = fine ? 50.0 : 16.0
+        let step = Swift.max(1, Int(round(Double(maxValue) / stepDivisor)))
+        let signedDirection = direction > 0 ? 1 : -1
+        return Swift.max(0, Swift.min(maxValue, current + step * signedDirection))
+    }
+
+    /// Normalizes a hardware brightness value into `0.0...1.0`.
+    public static func normalized(current: Int, max maxValue: Int) -> Double {
+        guard maxValue > 0 else { return 0 }
+        return Swift.max(0, Swift.min(1, Double(current) / Double(maxValue)))
+    }
+
+    /// Converts a Quartz top-left window rect into its Cocoa bottom-left center point.
+    public static func cocoaWindowCenter(
+        quartzOrigin: CGPoint,
+        size: CGSize,
+        primaryScreenHeight: CGFloat
+    ) -> CGPoint? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let centerX = quartzOrigin.x + size.width * 0.5
+        let centerY = primaryScreenHeight - (quartzOrigin.y + size.height * 0.5)
+        return CGPoint(x: centerX, y: centerY)
+    }
+
+    /// Computes squared Euclidean distance from a point to the nearest point inside a rect (0 if contained).
+    public static func distanceSquared(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = Swift.max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = Swift.max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+}

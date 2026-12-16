@@ -51,7 +51,7 @@ struct LuxEntry {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var displayManager: DisplayManager?
@@ -80,9 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = globalClickMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
+        removeGlobalClickMonitor()
         keyTap?.shutdown()
         displayManager?.shutdown()
     }
@@ -100,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = NSHostingController(
             rootView: PopoverView(
                 displayManager: manager,
@@ -115,23 +114,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let popover, let button = statusItem?.button else { return }
         if popover.isShown {
-            closePopover()
+            popover.performClose(nil)
         } else {
-            displayManager?.refreshBuiltinBrightness()
+            displayManager?.refreshAllBrightness()
             displayManager?.refreshActiveDisplay()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
 
+            removeGlobalClickMonitor()
             globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.closePopover()
+                    self?.popover?.performClose(nil)
                 }
             }
         }
     }
 
-    private func closePopover() {
-        popover?.performClose(nil)
+    func popoverDidClose(_ notification: Notification) {
+        removeGlobalClickMonitor()
+    }
+
+    private func removeGlobalClickMonitor() {
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
             globalClickMonitor = nil

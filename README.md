@@ -30,6 +30,9 @@ macOS doesn't natively support controlling hardware backlight brightness on thir
 # Build build/Lux.app
 make build
 
+# Run unit tests
+make test
+
 # Run a read-only diagnostic check of connected displays & DDC/CI brightness
 make check
 

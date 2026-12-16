@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import LuxCore
 
 enum ActiveMonitorMode: String, CaseIterable, Identifiable {
     case mouse = "Mouse"
@@ -19,13 +20,11 @@ struct ManagedDisplay: Identifiable, Equatable {
     var maxBrightness: Int
 
     var normalizedBrightness: Double {
-        guard maxBrightness > 0 else { return 0 }
-        return Double(brightness) / Double(maxBrightness)
+        BrightnessMath.normalized(current: brightness, max: maxBrightness)
     }
 
     var percentage: Int {
-        guard maxBrightness > 0 else { return 0 }
-        return Int(round(normalizedBrightness * 100.0))
+        Int(round(normalizedBrightness * 100.0))
     }
 }
 
@@ -43,6 +42,7 @@ final class DisplayManager: ObservableObject {
     private static let modeDefaultsKey = "lux.activeMonitorMode"
 
     private var ddcServices: [CGDirectDisplayID: DDCService] = [:]
+    private var writeGeneration: [CGDirectDisplayID: UInt64] = [:]
     private var reconfigWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
     private let hud = BrightnessHUDController()
@@ -110,18 +110,7 @@ final class DisplayManager: ObservableObject {
 
         self.displays = nextDisplays
         refreshActiveDisplay()
-
-        // Read hardware DDC brightness asynchronously so we never stall the main thread.
-        for (id, service) in services {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let reading = service.readBrightness() else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, let idx = self.displays.firstIndex(where: { $0.id == id }) else { return }
-                    self.displays[idx].brightness = min(reading.current, reading.max)
-                    self.displays[idx].maxBrightness = reading.max
-                }
-            }
-        }
+        refreshExternalBrightnessAsync()
     }
 
     func refreshBuiltinBrightness() {
@@ -130,6 +119,31 @@ final class DisplayManager: ObservableObject {
                 displays[idx].brightness = Int(round(raw * 100.0))
             }
         }
+    }
+
+    /// Non-blocking async DDC read for all external monitors.
+    /// Uses `writeGeneration` so stale reads never overwrite a brightness change made while the read was in flight.
+    func refreshExternalBrightnessAsync() {
+        for (id, service) in ddcServices {
+            let startGen = writeGeneration[id] ?? 0
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let reading = service.readBrightness() else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          (self.writeGeneration[id] ?? 0) == startGen,
+                          let idx = self.displays.firstIndex(where: { $0.id == id }) else {
+                        return
+                    }
+                    self.displays[idx].brightness = min(reading.current, reading.max)
+                    self.displays[idx].maxBrightness = reading.max
+                }
+            }
+        }
+    }
+
+    func refreshAllBrightness() {
+        refreshBuiltinBrightness()
+        refreshExternalBrightnessAsync()
     }
 
     @discardableResult
@@ -158,9 +172,9 @@ final class DisplayManager: ObservableObject {
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
             return screen.displayID
         }
-        // Edge fallback: pick screen with smallest distance to mouse
         let closest = NSScreen.screens.min { a, b in
-            a.frame.distanceSquared(to: mouse) < b.frame.distanceSquared(to: mouse)
+            BrightnessMath.distanceSquared(from: mouse, to: a.frame)
+                < BrightnessMath.distanceSquared(from: mouse, to: b.frame)
         }
         return closest?.displayID
     }
@@ -169,38 +183,49 @@ final class DisplayManager: ObservableObject {
         let systemWide = AXUIElementCreateSystemWide()
         var appRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
-              let appElement = appRef else {
+              let appObj = appRef,
+              CFGetTypeID(appObj) == AXUIElementGetTypeID() else {
             return nil
         }
+        let appElement = unsafeDowncast(appObj as AnyObject, to: AXUIElement.self)
 
         var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement as! AXUIElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-              let winElement = winRef else {
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winObj = winRef,
+              CFGetTypeID(winObj) == AXUIElementGetTypeID() else {
             return nil
         }
+        let winElement = unsafeDowncast(winObj as AnyObject, to: AXUIElement.self)
 
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(winElement as! AXUIElement, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(winElement as! AXUIElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posVal = posRef,
-              let sizeVal = sizeRef else {
+        guard AXUIElementCopyAttributeValue(winElement, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(winElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posObj = posRef,
+              let sizeObj = sizeRef,
+              CFGetTypeID(posObj) == AXValueGetTypeID(),
+              CFGetTypeID(sizeObj) == AXValueGetTypeID() else {
             return nil
         }
+
+        let posVal = unsafeDowncast(posObj as AnyObject, to: AXValue.self)
+        let sizeVal = unsafeDowncast(sizeObj as AnyObject, to: AXValue.self)
 
         var origin = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
-              size.width > 0, size.height > 0 else {
+        guard AXValueGetValue(posVal, .cgPoint, &origin),
+              AXValueGetValue(sizeVal, .cgSize, &size) else {
             return nil
         }
 
-        // Convert Quartz top-left coordinates to Cocoa bottom-left screen coordinates.
         let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
-        let centerX = origin.x + size.width * 0.5
-        let centerY = primaryHeight - (origin.y + size.height * 0.5)
-        let center = NSPoint(x: centerX, y: centerY)
+        guard let center = BrightnessMath.cocoaWindowCenter(
+            quartzOrigin: origin,
+            size: size,
+            primaryScreenHeight: primaryHeight
+        ) else {
+            return nil
+        }
 
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
             return screen.displayID
@@ -232,11 +257,14 @@ final class DisplayManager: ObservableObject {
             return false
         }
 
-        let normalStep = max(1, Int(round(Double(target.maxBrightness) / 16.0)))
-        let fineStep = max(1, Int(round(Double(target.maxBrightness) / 50.0)))
-        let delta = (fine ? fineStep : normalStep) * direction
-        let nextValue = max(0, min(target.maxBrightness, target.brightness + delta))
+        let nextValue = BrightnessMath.steppedBrightness(
+            current: target.brightness,
+            max: target.maxBrightness,
+            direction: direction,
+            fine: fine
+        )
 
+        writeGeneration[target.id, default: 0] &+= 1
         displays[idx].brightness = nextValue
         service.setBrightnessCoalesced(nextValue)
 
@@ -254,6 +282,7 @@ final class DisplayManager: ObservableObject {
     func setBrightness(_ value: Int, for displayID: CGDirectDisplayID) {
         guard let idx = displays.firstIndex(where: { $0.id == displayID }) else { return }
         let clamped = max(0, min(displays[idx].maxBrightness, value))
+        writeGeneration[displayID, default: 0] &+= 1
         displays[idx].brightness = clamped
 
         if displays[idx].isBuiltin {
@@ -314,13 +343,5 @@ private func displayReconfigurationCallback(
 extension NSScreen {
     var displayID: CGDirectDisplayID {
         (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-    }
-}
-
-private extension NSRect {
-    func distanceSquared(to point: NSPoint) -> CGFloat {
-        let dx = max(minX - point.x, 0, point.x - maxX)
-        let dy = max(minY - point.y, 0, point.y - maxY)
-        return dx * dx + dy * dy
     }
 }

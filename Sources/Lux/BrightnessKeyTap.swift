@@ -23,9 +23,10 @@ final class BrightnessKeyTap: ObservableObject {
     private static let nxKeyBrightnessUp = 2
     private static let nxKeyBrightnessDown = 3
 
-    // Virtual key codes sent by some external keyboards (F15 = Up, F14 = Down)
-    private static let vkBrightnessUp: Int64 = 144
-    private static let vkBrightnessDown: Int64 = 145
+    // Virtual key codes sent by external Apple / USB keyboards
+    // 144/145 = dedicated brightness up/down; 113/107 = F15/F14 (macOS default external brightness keys)
+    private static let vkBrightnessUpCodes: Set<Int64> = [144, 113]
+    private static let vkBrightnessDownCodes: Set<Int64> = [145, 107]
 
     init(onBrightnessKey: @escaping @MainActor (_ direction: Int, _ fine: Bool) -> Bool) {
         self.onBrightnessKey = onBrightnessKey
@@ -158,15 +159,21 @@ final class BrightnessKeyTap: ObservableObject {
             return false
         }
 
-        // 2. External keyboard F14/F15 brightness keys
+        // 2. External keyboard brightness keys (144/145 and F14/F15 = 107/113)
         if type == .keyDown || type == .keyUp {
             let vk = event.getIntegerValueField(.keyboardEventKeycode)
-            guard vk == Self.vkBrightnessUp || vk == Self.vkBrightnessDown else {
+            let isUp = Self.vkBrightnessUpCodes.contains(vk)
+            let isDown = Self.vkBrightnessDownCodes.contains(vk)
+            guard isUp || isDown else {
                 return false
             }
 
             if type == .keyDown {
-                let direction = vk == Self.vkBrightnessUp ? 1 : -1
+                // Avoid hijacking custom Command/Control shortcuts mapped to F14/F15
+                if !event.flags.intersection([.maskCommand, .maskControl]).isEmpty {
+                    return false
+                }
+                let direction = isUp ? 1 : -1
                 if onBrightnessKey(direction, isFine) {
                     consumedVirtualKeys.insert(vk)
                     return true

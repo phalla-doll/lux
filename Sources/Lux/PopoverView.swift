@@ -43,7 +43,7 @@ struct PopoverView: View {
         .padding(14)
         .frame(width: 286)
         .onAppear {
-            displayManager.refreshBuiltinBrightness()
+            displayManager.refreshAllBrightness()
             displayManager.refreshActiveDisplay()
             keyTap.refreshPermissionAndStart()
             launchAtLogin = SMAppService.mainApp.status == .enabled

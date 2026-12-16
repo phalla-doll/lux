@@ -6,13 +6,13 @@ BIN_PATH := .build/release/$(APP_NAME)
 ICONSET := $(BUILD_DIR)/AppIcon.iconset
 ICNS := $(BUILD_DIR)/AppIcon.icns
 
-.PHONY: all build install run check clean
+.PHONY: all build install run check test clean
 
 all: build
 
 build: $(APP_BUNDLE)
 
-$(BIN_PATH): $(wildcard Sources/Lux/*.swift) Package.swift
+$(BIN_PATH): $(wildcard Sources/Lux/*.swift) $(wildcard Sources/LuxCore/*.swift) Package.swift
 	swift build -c release
 
 $(ICNS): scripts/make_icon.swift
@@ -42,6 +42,9 @@ run: build
 
 check: build
 	$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME) --check
+
+test:
+	swift test
 
 clean:
 	rm -rf $(BUILD_DIR) .build
