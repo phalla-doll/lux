@@ -1,0 +1,140 @@
+import AppKit
+import CoreGraphics
+import SwiftUI
+
+@main
+struct LuxEntry {
+    static func main() {
+        // Optional CLI diagnostic mode: `Lux --check`
+        if CommandLine.arguments.contains("--check") {
+            runDiagnosticCheck()
+            return
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+
+    private static func runDiagnosticCheck() {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else {
+            fputs("Failed to query displays\n", stderr)
+            exit(1)
+        }
+        let onlineIDs = Array(ids.prefix(Int(count)))
+        let ddcServices = DDCService.discoverExternalServices(for: onlineIDs)
+
+        print("Lux Diagnostic Check — \(onlineIDs.count) display(s) online")
+        print("Accessibility trusted: \(AXIsProcessTrusted())")
+
+        for id in onlineIDs {
+            let builtin = CGDisplayIsBuiltin(id) != 0
+            let name = PrivateDisplayBridge.productName(for: id) ?? (builtin ? "Built-in Display" : "External Display")
+            if builtin {
+                let br = PrivateDisplayBridge.getBuiltinBrightness(for: id).map { "\(Int(round($0 * 100)))%" } ?? "unavailable"
+                print("  [Built-in] id=\(id) name=\"\(name)\" brightness=\(br)")
+            } else if let ddc = ddcServices[id] {
+                if let reading = ddc.readBrightness() {
+                    print("  [External/DDC] id=\(id) name=\"\(name)\" brightness=\(reading.current)/\(reading.max)")
+                } else {
+                    print("  [External/DDC] id=\(id) name=\"\(name)\" brightness=read_failed")
+                }
+            } else {
+                print("  [External] id=\(id) name=\"\(name)\" ddc=not_found")
+            }
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var displayManager: DisplayManager?
+    private var keyTap: BrightnessKeyTap?
+    private var globalClickMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure only a single instance of Lux runs at a time
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            if running.count > 1 {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        let manager = DisplayManager()
+        let tap = BrightnessKeyTap { [weak manager] direction, fine in
+            manager?.handleBrightnessKey(direction: direction, fine: fine) ?? false
+        }
+
+        self.displayManager = manager
+        self.keyTap = tap
+
+        setupMenuBar(manager: manager, keyTap: tap)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        keyTap?.shutdown()
+        displayManager?.shutdown()
+    }
+
+    private func setupMenuBar(manager: DisplayManager, keyTap: BrightnessKeyTap) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "Lux")
+            image?.isTemplate = true
+            button.image = image
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = NSHostingController(
+            rootView: PopoverView(
+                displayManager: manager,
+                keyTap: keyTap,
+                onQuit: { NSApp.terminate(nil) }
+            )
+        )
+
+        self.statusItem = item
+        self.popover = popover
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let popover, let button = statusItem?.button else { return }
+        if popover.isShown {
+            closePopover()
+        } else {
+            displayManager?.refreshBuiltinBrightness()
+            displayManager?.refreshActiveDisplay()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+
+            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.closePopover()
+                }
+            }
+        }
+    }
+
+    private func closePopover() {
+        popover?.performClose(nil)
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalClickMonitor = nil
+        }
+    }
+}
