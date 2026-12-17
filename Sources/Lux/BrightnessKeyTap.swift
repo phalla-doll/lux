@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 
 /// Intercepts native macOS brightness keys (`F1`/`F2`, `F14`/`F15`) via a non-blocking `CGEventTap`.
-/// Events are consumed ONLY when the active monitor is a DDC-capable external display;
+/// Events are consumed ONLY when the active monitor is an external display;
 /// otherwise they pass straight through to macOS so built-in Retina brightness stays 100% native.
 @MainActor
 final class BrightnessKeyTap: ObservableObject {
@@ -16,6 +16,8 @@ final class BrightnessKeyTap: ObservableObject {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var permissionTimer: Timer?
+    private var permissionPollDeadline: Date?
+    private var accessibilityObserver: NSObjectProtocol?
     private var consumedMediaKeys = Set<Int>()
     private var consumedVirtualKeys = Set<Int64>()
 
@@ -23,35 +25,41 @@ final class BrightnessKeyTap: ObservableObject {
     private static let nxKeyBrightnessUp = 2
     private static let nxKeyBrightnessDown = 3
 
-    // Virtual key codes sent by external Apple / USB keyboards
+    // Virtual key codes sent by external Apple / USB keyboards:
     // 144/145 = dedicated brightness up/down; 113/107 = F15/F14 (macOS default external brightness keys)
-    private static let vkBrightnessUpCodes: Set<Int64> = [144, 113]
-    private static let vkBrightnessDownCodes: Set<Int64> = [145, 107]
+    private static let vkBrightnessUp1: Int64 = 144
+    private static let vkBrightnessUp2: Int64 = 113
+    private static let vkBrightnessDown1: Int64 = 145
+    private static let vkBrightnessDown2: Int64 = 107
 
     init(onBrightnessKey: @escaping @MainActor (_ direction: Int, _ fine: Bool) -> Bool) {
         self.onBrightnessKey = onBrightnessKey
+        observeAccessibilityChanges()
         refreshPermissionAndStart()
     }
 
     func shutdown() {
-        permissionTimer?.invalidate()
-        permissionTimer = nil
+        stopPermissionPolling()
+        if let observer = accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            accessibilityObserver = nil
+        }
         stopTap()
     }
 
     func refreshPermissionAndStart() {
         let trusted = AXIsProcessTrusted()
-        hasAccessibilityPermission = trusted
+        if hasAccessibilityPermission != trusted {
+            hasAccessibilityPermission = trusted
+        }
 
         if trusted {
-            permissionTimer?.invalidate()
-            permissionTimer = nil
+            stopPermissionPolling()
             if eventTap == nil {
                 startTap()
             }
         } else {
             stopTap()
-            startPermissionPolling()
         }
     }
 
@@ -62,16 +70,48 @@ final class BrightnessKeyTap: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        startPermissionPolling()
+        startBoundedPermissionPolling(duration: 90)
     }
 
-    private func startPermissionPolling() {
-        guard permissionTimer == nil else { return }
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshPermissionAndStart()
+    /// Listens for macOS Accessibility permission changes with zero idle CPU wakeups.
+    private func observeAccessibilityChanges() {
+        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // System notification can fire slightly before AXIsProcessTrusted() reflects the update.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.refreshPermissionAndStart()
+                }
             }
         }
+    }
+
+    /// Short-lived fallback poll only while the user is actively granting Accessibility access.
+    private func startBoundedPermissionPolling(duration: TimeInterval) {
+        permissionPollDeadline = Date().addingTimeInterval(duration)
+        guard permissionTimer == nil else { return }
+
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshPermissionAndStart()
+                if let deadline = self.permissionPollDeadline, Date() >= deadline {
+                    self.stopPermissionPolling()
+                }
+            }
+        }
+        timer.tolerance = 0.3
+        RunLoop.main.add(timer, forMode: .common)
+        permissionTimer = timer
+    }
+
+    private func stopPermissionPolling() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        permissionPollDeadline = nil
     }
 
     private func startTap() {
@@ -89,7 +129,7 @@ final class BrightnessKeyTap: ObservableObject {
             callback: brightnessTapCallback,
             userInfo: userInfo
         ) else {
-            isTapActive = false
+            if isTapActive { isTapActive = false }
             return
         }
 
@@ -99,7 +139,7 @@ final class BrightnessKeyTap: ObservableObject {
 
         self.eventTap = tap
         self.runLoopSource = source
-        self.isTapActive = true
+        if !isTapActive { isTapActive = true }
     }
 
     private func stopTap() {
@@ -109,9 +149,10 @@ final class BrightnessKeyTap: ObservableObject {
         }
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
             eventTap = nil
         }
-        isTapActive = false
+        if isTapActive { isTapActive = false }
     }
 
     fileprivate func shouldConsumeEvent(type: CGEventType, event: CGEvent) -> Bool {
@@ -122,9 +163,34 @@ final class BrightnessKeyTap: ObservableObject {
             return false
         }
 
-        let isFine = event.flags.contains([.maskAlternate, .maskShift])
+        // Fast path for normal typing: check virtual key code with zero allocations or hashing.
+        if type == .keyDown || type == .keyUp {
+            let vk = event.getIntegerValueField(.keyboardEventKeycode)
+            let isUp = (vk == Self.vkBrightnessUp1 || vk == Self.vkBrightnessUp2)
+            let isDown = (vk == Self.vkBrightnessDown1 || vk == Self.vkBrightnessDown2)
+            guard isUp || isDown else {
+                return false
+            }
 
-        // 1. Standard MacBook & Apple keyboard media brightness keys (NX_SYSDEFINED, subtype 8)
+            if type == .keyDown {
+                let flags = event.flags
+                // Avoid hijacking custom Command/Control shortcuts mapped to F14/F15
+                if !flags.intersection([.maskCommand, .maskControl]).isEmpty {
+                    return false
+                }
+                let isFine = flags.contains([.maskAlternate, .maskShift])
+                let direction = isUp ? 1 : -1
+                if onBrightnessKey(direction, isFine) {
+                    consumedVirtualKeys.insert(vk)
+                    return true
+                }
+            } else if consumedVirtualKeys.remove(vk) != nil {
+                return true
+            }
+            return false
+        }
+
+        // Standard MacBook & Apple keyboard media brightness keys (NX_SYSDEFINED, subtype 8)
         if type.rawValue == 14 {
             guard let nsEvent = NSEvent(cgEvent: event),
                   nsEvent.type == .systemDefined,
@@ -134,15 +200,16 @@ final class BrightnessKeyTap: ObservableObject {
 
             let data1 = nsEvent.data1
             let keyCode = (data1 & 0xFFFF0000) >> 16
-            let keyFlags = data1 & 0x0000FFFF
-            let keyState = (keyFlags & 0xFF00) >> 8
-
             guard keyCode == Self.nxKeyBrightnessUp || keyCode == Self.nxKeyBrightnessDown else {
                 return false
             }
 
+            let keyFlags = data1 & 0x0000FFFF
+            let keyState = (keyFlags & 0xFF00) >> 8
+
             // Key down (0x0A) or repeat
             if keyState == 0x0A {
+                let isFine = event.flags.contains([.maskAlternate, .maskShift])
                 let direction = keyCode == Self.nxKeyBrightnessUp ? 1 : -1
                 if onBrightnessKey(direction, isFine) {
                     consumedMediaKeys.insert(keyCode)
@@ -153,32 +220,6 @@ final class BrightnessKeyTap: ObservableObject {
 
             // Key up (0x0B): consume matching key-up if we consumed key-down
             if keyState == 0x0B, consumedMediaKeys.remove(keyCode) != nil {
-                return true
-            }
-
-            return false
-        }
-
-        // 2. External keyboard brightness keys (144/145 and F14/F15 = 107/113)
-        if type == .keyDown || type == .keyUp {
-            let vk = event.getIntegerValueField(.keyboardEventKeycode)
-            let isUp = Self.vkBrightnessUpCodes.contains(vk)
-            let isDown = Self.vkBrightnessDownCodes.contains(vk)
-            guard isUp || isDown else {
-                return false
-            }
-
-            if type == .keyDown {
-                // Avoid hijacking custom Command/Control shortcuts mapped to F14/F15
-                if !event.flags.intersection([.maskCommand, .maskControl]).isEmpty {
-                    return false
-                }
-                let direction = isUp ? 1 : -1
-                if onBrightnessKey(direction, isFine) {
-                    consumedVirtualKeys.insert(vk)
-                    return true
-                }
-            } else if consumedVirtualKeys.remove(vk) != nil {
                 return true
             }
         }
