@@ -11,13 +11,22 @@ enum ActiveMonitorMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum DisplayControlMode: Equatable {
+    case builtin
+    case ddc
+    case software
+}
+
 struct ManagedDisplay: Identifiable, Equatable {
     let id: CGDirectDisplayID
     let name: String
-    let isBuiltin: Bool
-    let supportsDDC: Bool
+    var controlMode: DisplayControlMode
     var brightness: Int
     var maxBrightness: Int
+
+    var isBuiltin: Bool { controlMode == .builtin }
+    var supportsDDC: Bool { controlMode == .ddc }
+    var isSoftwareControlled: Bool { controlMode == .software }
 
     var normalizedBrightness: Double {
         BrightnessMath.normalized(current: brightness, max: maxBrightness)
@@ -46,6 +55,7 @@ final class DisplayManager: ObservableObject {
     private var reconfigWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
     private let hud = BrightnessHUDController()
+    private let softwareBrightness = SoftwareBrightnessController()
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.modeDefaultsKey)
@@ -61,6 +71,7 @@ final class DisplayManager: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        softwareBrightness.restoreAll()
     }
 
     // MARK: - Discovery & Refresh
@@ -70,6 +81,8 @@ final class DisplayManager: ObservableObject {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return }
         let onlineIDs = Array(ids.prefix(Int(count)))
+
+        softwareBrightness.pruneDisconnected(onlineIDs: Set(onlineIDs))
 
         let services = DDCService.discoverExternalServices(for: onlineIDs)
         self.ddcServices = services
@@ -88,20 +101,25 @@ final class DisplayManager: ObservableObject {
                 nextDisplays.append(ManagedDisplay(
                     id: id,
                     name: name,
-                    isBuiltin: true,
-                    supportsDDC: false,
+                    controlMode: .builtin,
                     brightness: pct,
                     maxBrightness: 100
                 ))
             } else {
-                let hasDDC = services[id] != nil
-                let fallbackCur = existingByID[id]?.brightness ?? 50
-                let fallbackMax = existingByID[id]?.maxBrightness ?? 100
+                let existing = existingByID[id]
+                let initialMode: DisplayControlMode
+                if let existing {
+                    initialMode = existing.controlMode
+                } else {
+                    initialMode = services[id] != nil ? .ddc : .software
+                }
+
+                let fallbackCur = existing?.brightness ?? 100
+                let fallbackMax = existing?.maxBrightness ?? 100
                 nextDisplays.append(ManagedDisplay(
                     id: id,
                     name: name,
-                    isBuiltin: false,
-                    supportsDDC: hasDDC,
+                    controlMode: initialMode,
                     brightness: fallbackCur,
                     maxBrightness: fallbackMax
                 ))
@@ -109,33 +127,61 @@ final class DisplayManager: ObservableObject {
         }
 
         self.displays = nextDisplays
+        for display in nextDisplays where display.isSoftwareControlled {
+            softwareBrightness.reapplyIfActive(for: display.id)
+        }
+
         refreshActiveDisplay()
-        refreshExternalBrightnessAsync()
+        refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
     }
 
     func refreshBuiltinBrightness() {
         for idx in displays.indices where displays[idx].isBuiltin {
             if let raw = PrivateDisplayBridge.getBuiltinBrightness(for: displays[idx].id) {
-                displays[idx].brightness = Int(round(raw * 100.0))
+                let pct = Int(round(raw * 100.0))
+                if displays[idx].brightness != pct {
+                    displays[idx].brightness = pct
+                }
             }
         }
     }
 
-    /// Non-blocking async DDC read for all external monitors.
-    /// Uses `writeGeneration` so stale reads never overwrite a brightness change made while the read was in flight.
-    func refreshExternalBrightnessAsync() {
+    /// Non-blocking async DDC probe/read for external monitors.
+    /// Automatically upgrades to hardware DDC if responsive, or falls back to software gamma dimming if DDC NACKs.
+    func refreshExternalBrightnessAsync(includeSoftwareDisplays: Bool = false) {
         for (id, service) in ddcServices {
+            if !includeSoftwareDisplays,
+               let display = displays.first(where: { $0.id == id }),
+               display.isSoftwareControlled {
+                continue
+            }
             let startGen = writeGeneration[id] ?? 0
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let reading = service.readBrightness() else { return }
+                let reading = service.readBrightness()
                 Task { @MainActor [weak self] in
                     guard let self,
-                          (self.writeGeneration[id] ?? 0) == startGen,
                           let idx = self.displays.firstIndex(where: { $0.id == id }) else {
                         return
                     }
-                    self.displays[idx].brightness = min(reading.current, reading.max)
-                    self.displays[idx].maxBrightness = reading.max
+
+                    if let reading {
+                        if self.displays[idx].controlMode == .software {
+                            self.softwareBrightness.restore(displayID: id)
+                            self.displays[idx].controlMode = .ddc
+                        }
+                        if (self.writeGeneration[id] ?? 0) == startGen {
+                            let clampedCur = min(reading.current, reading.max)
+                            if self.displays[idx].brightness != clampedCur {
+                                self.displays[idx].brightness = clampedCur
+                            }
+                            if self.displays[idx].maxBrightness != reading.max {
+                                self.displays[idx].maxBrightness = reading.max
+                            }
+                        }
+                    } else {
+                        let userModifiedInFlight = (self.writeGeneration[id] ?? 0) != startGen
+                        self.fallbackToSoftware(displayID: id, applyCurrentLevel: userModifiedInFlight)
+                    }
                 }
             }
         }
@@ -143,7 +189,7 @@ final class DisplayManager: ObservableObject {
 
     func refreshAllBrightness() {
         refreshBuiltinBrightness()
-        refreshExternalBrightnessAsync()
+        refreshExternalBrightnessAsync(includeSoftwareDisplays: false)
     }
 
     @discardableResult
@@ -236,7 +282,7 @@ final class DisplayManager: ObservableObject {
     // MARK: - Brightness Control
 
     /// Handles a native brightness key press. Returns `true` if Lux handled and consumed the event
-    /// (active monitor is a DDC-capable external monitor), or `false` to pass through to macOS (built-in display).
+    /// (active monitor is an external monitor), or `false` to pass through to macOS (built-in display).
     func handleBrightnessKey(direction: Int, fine: Bool) -> Bool {
         guard let targetID = refreshActiveDisplay(),
               let idx = displays.firstIndex(where: { $0.id == targetID }) else {
@@ -253,10 +299,6 @@ final class DisplayManager: ObservableObject {
             return false
         }
 
-        guard target.supportsDDC, let service = ddcServices[target.id] else {
-            return false
-        }
-
         let nextValue = BrightnessMath.steppedBrightness(
             current: target.brightness,
             max: target.maxBrightness,
@@ -264,9 +306,7 @@ final class DisplayManager: ObservableObject {
             fine: fine
         )
 
-        writeGeneration[target.id, default: 0] &+= 1
-        displays[idx].brightness = nextValue
-        service.setBrightnessCoalesced(nextValue)
+        applyExternalBrightness(nextValue, at: idx)
 
         let screen = NSScreen.screens.first(where: { $0.displayID == target.id })
         hud.show(
@@ -278,18 +318,59 @@ final class DisplayManager: ObservableObject {
         return true
     }
 
-    /// Sets brightness from the menu bar slider (supports both built-in and external DDC monitors).
+    /// Sets brightness from the menu bar slider (supports built-in, hardware DDC, and software gamma fallback).
     func setBrightness(_ value: Int, for displayID: CGDirectDisplayID) {
         guard let idx = displays.firstIndex(where: { $0.id == displayID }) else { return }
+        let clamped = max(0, min(displays[idx].maxBrightness, value))
+        guard clamped != displays[idx].brightness else { return }
+
+        if displays[idx].isBuiltin {
+            writeGeneration[displayID, default: 0] &+= 1
+            displays[idx].brightness = clamped
+            let normalized = Float(clamped) / Float(max(1, displays[idx].maxBrightness))
+            PrivateDisplayBridge.setBuiltinBrightness(for: displayID, value: normalized)
+        } else {
+            applyExternalBrightness(clamped, at: idx)
+        }
+    }
+
+    private func applyExternalBrightness(_ value: Int, at idx: Int) {
+        let displayID = displays[idx].id
         let clamped = max(0, min(displays[idx].maxBrightness, value))
         writeGeneration[displayID, default: 0] &+= 1
         displays[idx].brightness = clamped
 
-        if displays[idx].isBuiltin {
-            let normalized = Float(clamped) / Float(max(1, displays[idx].maxBrightness))
-            PrivateDisplayBridge.setBuiltinBrightness(for: displayID, value: normalized)
-        } else if let service = ddcServices[displayID] {
-            service.setBrightnessCoalesced(clamped)
+        switch displays[idx].controlMode {
+        case .ddc:
+            if let service = ddcServices[displayID] {
+                service.setBrightnessCoalesced(clamped) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.fallbackToSoftware(displayID: displayID, applyCurrentLevel: true)
+                    }
+                }
+            } else {
+                fallbackToSoftware(displayID: displayID, applyCurrentLevel: true)
+            }
+        case .software:
+            softwareBrightness.setBrightness(normalized: displays[idx].normalizedBrightness, for: displayID)
+        case .builtin:
+            break
+        }
+    }
+
+    private func fallbackToSoftware(displayID: CGDirectDisplayID, applyCurrentLevel: Bool) {
+        guard let idx = displays.firstIndex(where: { $0.id == displayID }),
+              !displays[idx].isBuiltin else {
+            return
+        }
+
+        let wasSoftware = displays[idx].controlMode == .software
+        displays[idx].controlMode = .software
+        displays[idx].maxBrightness = 100
+        displays[idx].brightness = max(0, min(100, displays[idx].brightness))
+
+        if applyCurrentLevel || wasSoftware {
+            softwareBrightness.setBrightness(normalized: displays[idx].normalizedBrightness, for: displayID)
         }
     }
 

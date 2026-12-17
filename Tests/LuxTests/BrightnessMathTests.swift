@@ -62,4 +62,17 @@ struct BrightnessMathTests {
         #expect(BrightnessMath.distanceSquared(from: CGPoint(x: 100, y: 100), to: rect) == 0)
         #expect(BrightnessMath.distanceSquared(from: CGPoint(x: 103, y: 104), to: rect) == 25)
     }
+
+    @Test("Software gamma scale preserves safe floor, full output, and monotonicity")
+    func softwareGammaScale() {
+        #expect(BrightnessMath.gammaScale(forNormalized: 0.0) == 0.10)
+        #expect(BrightnessMath.gammaScale(forNormalized: -0.5) == 0.10)
+        #expect(BrightnessMath.gammaScale(forNormalized: 1.0) == 1.0)
+        #expect(BrightnessMath.gammaScale(forNormalized: 1.5) == 1.0)
+
+        let low = BrightnessMath.gammaScale(forNormalized: 0.25)
+        let mid = BrightnessMath.gammaScale(forNormalized: 0.50)
+        let high = BrightnessMath.gammaScale(forNormalized: 0.75)
+        #expect(low > 0.10 && low < mid && mid < high && high < 1.0)
+    }
 }

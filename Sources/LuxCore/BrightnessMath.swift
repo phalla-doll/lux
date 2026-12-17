@@ -23,6 +23,15 @@ public enum BrightnessMath: Sendable {
         return Swift.max(0, Swift.min(1, Double(current) / Double(maxValue)))
     }
 
+    /// Maps normalized brightness (`0.0...1.0`) to a perceptual gamma LUT multiplier (`0.10...1.0`).
+    /// Keeps a safe visible floor at `0%` so a software-dimmed screen never turns completely black.
+    public static func gammaScale(forNormalized normalized: Double) -> Double {
+        let clamped = Swift.max(0.0, Swift.min(1.0, normalized))
+        let minFloor = 0.10
+        if clamped >= 1.0 { return 1.0 }
+        return minFloor + (1.0 - minFloor) * pow(clamped, 1.35)
+    }
+
     /// Converts a Quartz top-left window rect into its Cocoa bottom-left center point.
     public static func cocoaWindowCenter(
         quartzOrigin: CGPoint,

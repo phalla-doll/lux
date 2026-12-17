@@ -41,10 +41,10 @@ struct LuxEntry {
                 if let reading = ddc.readBrightness() {
                     print("  [External/DDC] id=\(id) name=\"\(name)\" brightness=\(reading.current)/\(reading.max)")
                 } else {
-                    print("  [External/DDC] id=\(id) name=\"\(name)\" brightness=read_failed")
+                    print("  [External/Software] id=\(id) name=\"\(name)\" ddc=unresponsive (software gamma fallback)")
                 }
             } else {
-                print("  [External] id=\(id) name=\"\(name)\" ddc=not_found")
+                print("  [External/Software] id=\(id) name=\"\(name)\" ddc=not_found (software gamma fallback)")
             }
         }
     }

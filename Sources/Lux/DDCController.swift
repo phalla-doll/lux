@@ -33,6 +33,7 @@ final class DDCService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.phalla.lux.ddc", qos: .userInteractive)
     private let lock = NSLock()
     private var pendingValue: UInt16?
+    private var pendingFailureHandler: (@Sendable () -> Void)?
     private var isDraining = false
 
     let registryPath: String
@@ -120,10 +121,13 @@ final class DDCService: @unchecked Sendable {
     }
 
     /// Coalesced async write: rapid key presses skip stale intermediate I2C packets and immediately converge to the latest value.
-    func setBrightnessCoalesced(_ value: Int) {
+    func setBrightnessCoalesced(_ value: Int, onFailure: (@Sendable () -> Void)? = nil) {
         let clamped = UInt16(max(0, min(65535, value)))
         lock.lock()
         pendingValue = clamped
+        if let onFailure {
+            pendingFailureHandler = onFailure
+        }
         let shouldStart = !isDraining
         if shouldStart {
             isDraining = true
@@ -137,8 +141,10 @@ final class DDCService: @unchecked Sendable {
             while true {
                 self.lock.lock()
                 let next = self.pendingValue
+                let failureHandler = self.pendingFailureHandler
                 self.pendingValue = nil
                 if next == nil {
+                    self.pendingFailureHandler = nil
                     self.isDraining = false
                     self.lock.unlock()
                     return
@@ -146,7 +152,10 @@ final class DDCService: @unchecked Sendable {
                 self.lock.unlock()
 
                 if let target = next {
-                    _ = self.writeVCP(DDCPacket.vcpBrightness, value: target)
+                    let ok = self.writeVCP(DDCPacket.vcpBrightness, value: target)
+                    if !ok {
+                        failureHandler?()
+                    }
                     // Pace consecutive I2C writes so the monitor's MCU never drops packets
                     usleep(28_000)
                 }
@@ -171,7 +180,7 @@ final class DDCService: @unchecked Sendable {
         var send = DDCPacket.makeGetVCP(code: code)
         var recv = [UInt8](repeating: 0, count: 12)
 
-        for _ in 0..<3 {
+        for attempt in 0..<3 {
             let wr = send.withUnsafeMutableBytes { buf in
                 symbols.write(
                     avService,
@@ -181,9 +190,9 @@ final class DDCService: @unchecked Sendable {
                     UInt32(buf.count)
                 )
             }
-            usleep(45_000)
 
             if wr == kIOReturnSuccess {
+                usleep(45_000)
                 let rd = recv.withUnsafeMutableBytes { buf in
                     symbols.read(avService, DDCPacket.chipAddress, 0x00, buf.baseAddress!, 11)
                 }
@@ -191,7 +200,10 @@ final class DDCService: @unchecked Sendable {
                     return reading
                 }
             }
-            usleep(40_000)
+
+            if attempt < 2 {
+                usleep(wr == kIOReturnSuccess ? 40_000 : 20_000)
+            }
         }
         return nil
     }
