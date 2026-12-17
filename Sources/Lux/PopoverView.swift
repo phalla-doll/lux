@@ -177,21 +177,30 @@ private struct DisplayRow: View {
                         .foregroundStyle(Color.accentColor)
                 }
 
+                if display.isSoftwareControlled {
+                    Text("Software")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        .foregroundStyle(.secondary)
+                        .help("Monitor didn't respond to hardware DDC/CI — using smooth ColorSync gamma dimming.")
+                }
+
                 Spacer()
 
-                if display.isBuiltin || display.supportsDDC {
-                    Text("\(display.percentage)%")
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("No DDC")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                }
+                Text("\(display.percentage)%")
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
 
-            if display.isBuiltin || display.supportsDDC {
+            HStack(spacing: 10) {
+                Image(systemName: display.percentage == 0 ? "sun.min" : "sun.max.fill")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+
                 Slider(
                     value: Binding(
                         get: { Double(display.brightness) },
@@ -199,7 +208,7 @@ private struct DisplayRow: View {
                     ),
                     in: 0...Double(max(1, display.maxBrightness))
                 )
-                .controlSize(.small)
+                .tint(.primary)
             }
         }
     }

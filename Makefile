@@ -5,6 +5,7 @@ APP_BUNDLE := $(BUILD_DIR)/$(APP_NAME).app
 BIN_PATH := .build/release/$(APP_NAME)
 ICONSET := $(BUILD_DIR)/AppIcon.iconset
 ICNS := $(BUILD_DIR)/AppIcon.icns
+SDK_VERSION := $(shell xcrun --show-sdk-version)
 
 .PHONY: all build install run check test clean
 
@@ -12,8 +13,8 @@ all: build
 
 build: $(APP_BUNDLE)
 
-$(BIN_PATH): $(wildcard Sources/Lux/*.swift) $(wildcard Sources/LuxCore/*.swift) Package.swift
-	swift build -c release
+$(BIN_PATH): $(wildcard Sources/Lux/*.swift) $(wildcard Sources/LuxCore/*.swift) Package.swift Makefile
+	swift build -c release -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker $(SDK_VERSION)
 
 $(ICNS): scripts/make_icon.swift
 	@mkdir -p $(BUILD_DIR)

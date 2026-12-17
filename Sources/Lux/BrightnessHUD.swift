@@ -70,23 +70,30 @@ final class BrightnessHUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         panel.alphaValue = 0
 
-        let effect = NSVisualEffectView(frame: size)
-        effect.autoresizingMask = [.width, .height]
-        effect.material = .hudWindow
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 18
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 0.5
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-
         let hosting = NSHostingView(rootView: BrightnessHUDView(state: state))
         hosting.frame = size
         hosting.autoresizingMask = [.width, .height]
-        effect.addSubview(hosting)
 
-        panel.contentView = effect
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: size)
+            glass.autoresizingMask = [.width, .height]
+            glass.cornerRadius = 20
+            glass.contentView = hosting
+            panel.contentView = glass
+        } else {
+            let effect = NSVisualEffectView(frame: size)
+            effect.autoresizingMask = [.width, .height]
+            effect.material = .hudWindow
+            effect.state = .active
+            effect.blendingMode = .behindWindow
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = 18
+            effect.layer?.masksToBounds = true
+            effect.layer?.borderWidth = 0.5
+            effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            effect.addSubview(hosting)
+            panel.contentView = effect
+        }
         self.panel = panel
         self.hostingView = hosting
         return panel
