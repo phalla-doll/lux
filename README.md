@@ -9,19 +9,20 @@ macOS doesn't natively support controlling hardware backlight brightness on thir
 ## Features
 
 - **Native brightness keys (`F1`/`F2`, `F14`/`F15`) applied to the active monitor:**
-  - **External monitor active** → adjusts real hardware backlight brightness via DDC/CI (`VCP 0x10`) and displays a minimal frosted-glass HUD on that monitor.
+  - **External monitor active** → adjusts real hardware backlight brightness via DDC/CI (`VCP 0x10`) and displays a minimal Liquid Glass / frosted-glass HUD on that monitor.
+  - **Automatic software fallback** → if a monitor or video adapter (such as DP → DVI/HDMI) doesn't respond to DDC/CI, Lux seamlessly falls back to smooth ColorSync gamma LUT dimming (`CGSetDisplayTransferByTable`) with a safe 10% floor and restores your baseline profile on quit.
   - **Built-in display active** → passes brightness keys straight through to macOS so native Liquid Retina XDR brightness, Auto-Brightness, and macOS HUD remain untouched.
   - Hold **`Option + Shift`** with brightness keys for fine increments (`~2%` steps).
 - **Active monitor detection:** defaults to **Mouse** (screen under the cursor), with a one-click toggle to **Focused Window** in the menu bar popover.
-- **Fast & responsive DDC/CI:** reads hardware brightness asynchronously and coalesces rapid key presses or slider drags on a serial I2C queue so monitors never lag or drop packets.
-- **Minimal menu bar popover:** sliders for all connected displays, an `Active` indicator badge, automatic sync with physical monitor buttons when opened, **Launch at login** (`SMAppService`), and manual refresh.
-- **Hotplug & sleep/wake resilient:** automatically re-discovers displays and syncs hardware brightness after monitor plug/unplug or wake from sleep.
+- **Fast & zero-idle-bloat:** reads hardware brightness asynchronously, coalesces rapid I2C writes on a serial queue, uses zero-allocation gamma scratch buffers, and runs at `0.0%` CPU / `0` idle wakeups in the background.
+- **Native macOS UI (including Liquid Glass):** links against the active macOS SDK so macOS 26+ renders native Liquid Glass sliders, popovers, and HUD (`NSGlassEffectView`), with `Active` / `Software` badges, **Launch at login** (`SMAppService`), and manual refresh.
+- **Hotplug & sleep/wake resilient:** automatically re-discovers displays, re-applies software dimming or re-syncs hardware DDC brightness after monitor plug/unplug or wake from sleep.
 
 ## Requirements
 
 - **Apple Silicon Mac** (M1 / M2 / M3 / M4 series)
-- **macOS 14.0+**
-- **External monitor with DDC/CI enabled** (usually on by default on Dell UltraSharp and most USB-C / DisplayPort / HDMI monitors)
+- **macOS 14.0+** (with native Liquid Glass UI on macOS 26+)
+- **External monitor** — hardware backlight control via DDC/CI when supported (usually enabled by default on USB-C / DisplayPort / HDMI monitors), or automatic software gamma fallback otherwise
 - Xcode Command Line Tools (`swift`, `codesign`, `iconutil`) to build from source
 
 ## Build & Install
@@ -58,12 +59,13 @@ Intercepting native brightness keys (`F1`/`F2`) requires macOS **Accessibility**
 | File | Responsibility |
 | --- | --- |
 | `Sources/LuxCore/DDCPacket.swift` | Pure DDC/CI `Get`/`Set VCP` packet encoding, reply checksum validation, and Apple Silicon `dispextN` IORegistry tag parsing. |
-| `Sources/LuxCore/BrightnessMath.swift` | Pure brightness stepping/clamping math, Quartz-to-Cocoa window-center conversion, and screen-edge distance helpers. |
-| `Sources/Lux/DDCController.swift` | Discovers external `DCPAVServiceProxy` (`IOAVService`) endpoints, matches them to `CGDirectDisplayID` via `IODisplayLocation` (`dispextN`), and runs coalesced async I2C reads/writes. |
+| `Sources/LuxCore/BrightnessMath.swift` | Pure brightness stepping/clamping math, perceptual software gamma curve, Quartz-to-Cocoa window-center conversion, and screen-edge distance helpers. |
+| `Sources/Lux/DDCController.swift` | Discovers external `DCPAVServiceProxy` (`IOAVService`) endpoints, matches them to `CGDirectDisplayID` via `IODisplayLocation` (`dispextN`), and runs coalesced async I2C reads/writes with failure callbacks. |
+| `Sources/Lux/SoftwareBrightness.swift` | Zero-allocation ColorSync gamma LUT dimming fallback (`CGSetDisplayTransferByTable`) for non-DDC external displays, with baseline capture and clean restore on quit. |
 | `Sources/Lux/BuiltinBrightness.swift` | Dynamic bindings to macOS `DisplayServices` (built-in brightness) and `CoreDisplay` (display metadata & IORegistry location). |
-| `Sources/Lux/DisplayManager.swift` | Tracks online displays, resolves the active monitor (Mouse or Focused Window), guards async DDC reads against in-flight writes, handles hotplug/wake callbacks, and routes brightness adjustments. |
-| `Sources/Lux/BrightnessKeyTap.swift` | Non-blocking `CGEventTap` for `NX_SYSDEFINED` brightness media keys and external keyboard `F14`/`F15` (`107`/`113`, `144`/`145`) keys, with automatic tap recovery and Accessibility polling. |
-| `Sources/Lux/BrightnessHUD.swift` | Non-activating frosted-glass 16-segment HUD panel at screen-saver window level anchored to the active external monitor (works over full-screen apps). |
-| `Sources/Lux/PopoverView.swift` | Compact SwiftUI menu bar popover for sliders, active-monitor mode, and Launch at Login. |
+| `Sources/Lux/DisplayManager.swift` | Tracks online displays, resolves the active monitor (Mouse or Focused Window), auto-switches between hardware DDC and software gamma fallback, handles hotplug/wake callbacks, and routes brightness adjustments. |
+| `Sources/Lux/BrightnessKeyTap.swift` | Non-blocking `CGEventTap` for `NX_SYSDEFINED` brightness media keys and external keyboard `F14`/`F15` (`107`/`113`, `144`/`145`) keys, with automatic tap recovery and zero-wakeup Accessibility observation. |
+| `Sources/Lux/BrightnessHUD.swift` | Non-activating 16-segment HUD panel using `NSGlassEffectView` on macOS 26+ (`NSVisualEffectView` on macOS 14–15) anchored to the active external monitor (works over full-screen apps). |
+| `Sources/Lux/PopoverView.swift` | Compact SwiftUI menu bar popover with native Control Center-style brightness sliders, `Active`/`Software` badges, active-monitor mode, and Launch at Login. |
 | `Sources/Lux/LuxApp.swift` | App entry point, single-instance guard, menu bar status item + `NSPopoverDelegate`, and `--check` CLI diagnostics. |
-| `Tests/LuxTests/` | Swift Testing suites covering DDC/CI framing, checksum validation, real Dell reply parsing, `dispext` tag matching, stepping/clamping, and coordinate conversion. |
+| `Tests/LuxTests/` | Swift Testing suites covering DDC/CI framing, checksum validation, real Dell reply parsing, `dispext` tag matching, stepping/clamping, software gamma curve, and coordinate conversion. |
