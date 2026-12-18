@@ -96,17 +96,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.target = self
         }
 
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-        popover.contentViewController = NSHostingController(
+        let hostingController = NSHostingController(
             rootView: PopoverView(
                 displayManager: manager,
                 keyTap: keyTap,
                 onQuit: { NSApp.terminate(nil) }
             )
         )
+        // NSPopover positions its window before showing, from the content view controller's
+        // preferredContentSize. NSHostingController doesn't publish one with its default sizing
+        // options, so on macOS 27 the popover is laid out against a 320x320 placeholder and then
+        // shrunk from its top edge — leaving it detached ~100pt below the menu bar. Publishing the
+        // SwiftUI ideal size keeps it anchored to the status item (and tracking later size changes).
+        hostingController.sizingOptions = [.preferredContentSize]
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = hostingController
 
         self.statusItem = item
         self.popover = popover
