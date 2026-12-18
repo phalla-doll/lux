@@ -13,6 +13,7 @@ macOS doesn't natively support controlling hardware backlight brightness on thir
   - **Automatic software fallback** → if a monitor or video adapter (such as DP → DVI/HDMI) doesn't respond to DDC/CI, Lux seamlessly falls back to smooth ColorSync gamma LUT dimming (`CGSetDisplayTransferByTable`) with a safe 10% floor and restores your baseline profile on quit.
   - **Built-in display active** → passes brightness keys straight through to macOS so native Liquid Retina XDR brightness, Auto-Brightness, and macOS HUD remain untouched.
   - Hold **`Option + Shift`** with brightness keys for fine increments (`~2%` steps).
+- **External Auto-Brightness (shared Retina sensor, non-destructive):** optional zero-polling sync with macOS's built-in Retina Auto-Brightness via `DisplayServices` notifications. Uses software ColorSync gamma dimming so your monitor's hardware OSD brightness is never modified (stays normal immediately when unplugging or switching to another input like a console), preserves per-monitor manual offsets, and pauses automatically in clamshell mode or sleep.
 - **Active monitor detection:** defaults to **Mouse** (screen under the cursor), with a one-click toggle to **Focused Window** in the menu bar popover.
 - **Fast & zero-idle-bloat:** reads hardware brightness asynchronously, coalesces rapid I2C writes on a serial queue, uses zero-allocation gamma scratch buffers, and runs at `0.0%` CPU / `0` idle wakeups in the background.
 - **Native macOS UI (including Liquid Glass):** links against the active macOS SDK so macOS 26+ renders native Liquid Glass sliders, popovers, and HUD (`NSGlassEffectView`), with `Active` / `Software` badges, **Launch at login** (`SMAppService`), and manual refresh.
@@ -60,6 +61,7 @@ Intercepting native brightness keys (`F1`/`F2`) requires macOS **Accessibility**
 | --- | --- |
 | `Sources/LuxCore/DDCPacket.swift` | Pure DDC/CI `Get`/`Set VCP` packet encoding, reply checksum validation, and Apple Silicon `dispextN` IORegistry tag parsing. |
 | `Sources/LuxCore/BrightnessMath.swift` | Pure brightness stepping/clamping math, perceptual software gamma curve, Quartz-to-Cocoa window-center conversion, and screen-edge distance helpers. |
+| `Sources/LuxCore/AutoBrightnessPolicy.swift` | Pure non-destructive software auto-brightness routing policy, sync state machine, EDID persistence key builder, and per-monitor offset store. |
 | `Sources/Lux/DDCController.swift` | Discovers external `DCPAVServiceProxy` (`IOAVService`) endpoints, matches them to `CGDirectDisplayID` via `IODisplayLocation` (`dispextN`), and runs coalesced async I2C reads/writes with failure callbacks. |
 | `Sources/Lux/SoftwareBrightness.swift` | Zero-allocation ColorSync gamma LUT dimming fallback (`CGSetDisplayTransferByTable`) for non-DDC external displays, with baseline capture and clean restore on quit. |
 | `Sources/Lux/BuiltinBrightness.swift` | Dynamic bindings to macOS `DisplayServices` (built-in brightness) and `CoreDisplay` (display metadata & IORegistry location). |
