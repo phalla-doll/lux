@@ -36,7 +36,8 @@ struct LuxEntry {
             let name = PrivateDisplayBridge.productName(for: id) ?? (builtin ? "Built-in Display" : "External Display")
             if builtin {
                 let br = PrivateDisplayBridge.getBuiltinBrightness(for: id).map { "\(Int(round($0 * 100)))%" } ?? "unavailable"
-                print("  [Built-in] id=\(id) name=\"\(name)\" brightness=\(br)")
+                let alc = PrivateDisplayBridge.isBuiltinAutoBrightnessEnabled(for: id).map { $0 ? "on" : "off" } ?? "unavailable"
+                print("  [Built-in] id=\(id) name=\"\(name)\" brightness=\(br) autoBrightness=\(alc)")
             } else if let ddc = ddcServices[id] {
                 if let reading = ddc.readBrightness() {
                     print("  [External/DDC] id=\(id) name=\"\(name)\" brightness=\(reading.current)/\(reading.max)")
