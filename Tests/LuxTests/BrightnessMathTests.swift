@@ -75,4 +75,66 @@ struct BrightnessMathTests {
         let high = BrightnessMath.gammaScale(forNormalized: 0.75)
         #expect(low > 0.10 && low < mid && mid < high && high < 1.0)
     }
+
+    @Test("Synced offset captures and clamps relative difference between external and built-in displays")
+    func syncedOffsetMath() {
+        #expect(abs(BrightnessMath.syncedOffset(externalNormalized: 0.75, builtinNormalized: 0.60) - 0.15) < 1e-9)
+        #expect(abs(BrightnessMath.syncedOffset(externalNormalized: 0.40, builtinNormalized: 0.60) - (-0.20)) < 1e-9)
+        #expect(BrightnessMath.syncedOffset(externalNormalized: 1.5, builtinNormalized: -0.2) == 1.0)
+        #expect(BrightnessMath.syncedOffset(externalNormalized: -0.5, builtinNormalized: 1.2) == -1.0)
+    }
+
+    @Test("Synced target brightness applies offset, respects DDC deadband, and reaches endpoints")
+    func syncedTargetBrightnessMath() {
+        // Built-in drops from 0.60 to 0.35 with +0.15 offset => target 50 (current 75 -> delta 25 >= 2)
+        #expect(BrightnessMath.syncedTargetBrightness(
+            builtinNormalized: 0.35,
+            offset: 0.15,
+            current: 75,
+            max: 100,
+            minStep: 2
+        ) == 50)
+
+        // Tiny 1-step change inside deadband is skipped for DDC gentleness
+        #expect(BrightnessMath.syncedTargetBrightness(
+            builtinNormalized: 0.61,
+            offset: 0.15,
+            current: 75,
+            max: 100,
+            minStep: 2
+        ) == nil)
+
+        // Exact endpoints (0 and max) always converge even if delta < minStep
+        #expect(BrightnessMath.syncedTargetBrightness(
+            builtinNormalized: 0.0,
+            offset: 0.0,
+            current: 1,
+            max: 100,
+            minStep: 2
+        ) == 0)
+        #expect(BrightnessMath.syncedTargetBrightness(
+            builtinNormalized: 0.90,
+            offset: 0.15,
+            current: 99,
+            max: 100,
+            minStep: 2
+        ) == 100)
+
+        // Already at target returns nil
+        #expect(BrightnessMath.syncedTargetBrightness(
+            builtinNormalized: 0.50,
+            offset: 0.0,
+            current: 50,
+            max: 100,
+            minStep: 2
+        ) == nil)
+    }
+
+    @Test("Sync deadband scales for hardware DDC and stays 1 for software")
+    func syncDeadbandMath() {
+        #expect(BrightnessMath.syncDeadband(max: 100, isHardwareDDC: true) == 2)
+        #expect(BrightnessMath.syncDeadband(max: 255, isHardwareDDC: true) == 5)
+        #expect(BrightnessMath.syncDeadband(max: 100, isHardwareDDC: false) == 1)
+        #expect(BrightnessMath.syncDeadband(max: 0, isHardwareDDC: true) == 1)
+    }
 }

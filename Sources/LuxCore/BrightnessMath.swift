@@ -32,6 +32,49 @@ public enum BrightnessMath: Sendable {
         return minFloor + (1.0 - minFloor) * pow(clamped, 1.35)
     }
 
+    /// Computes a clamped relative brightness offset (`-1.0...1.0`) between an external display
+    /// and the built-in Retina display so manual tweaks are preserved during auto-brightness sync.
+    public static func syncedOffset(externalNormalized: Double, builtinNormalized: Double) -> Double {
+        let ext = Swift.max(0.0, Swift.min(1.0, externalNormalized))
+        let builtin = Swift.max(0.0, Swift.min(1.0, builtinNormalized))
+        return Swift.max(-1.0, Swift.min(1.0, ext - builtin))
+    }
+
+    /// Recommended minimum step threshold before issuing a synced brightness update.
+    /// Uses a ~2% deadband for hardware DDC/CI to prevent I2C flicker/spam, and 1 step for software LUTs.
+    public static func syncDeadband(max maxValue: Int, isHardwareDDC: Bool) -> Int {
+        guard maxValue > 0 else { return 1 }
+        guard isHardwareDDC else { return 1 }
+        return Swift.max(2, Int(round(Double(maxValue) * 0.02)))
+    }
+
+    /// Computes the next synced external brightness given the built-in display's normalized brightness
+    /// and the monitor's relative offset. Returns `nil` when the delta is within `minStep` (unless
+    /// converging to exact `0` or `maxValue`).
+    public static func syncedTargetBrightness(
+        builtinNormalized: Double,
+        offset: Double,
+        current: Int,
+        max maxValue: Int,
+        minStep: Int = 2
+    ) -> Int? {
+        guard maxValue > 0 else { return nil }
+        let builtin = Swift.max(0.0, Swift.min(1.0, builtinNormalized))
+        let clampedOffset = Swift.max(-1.0, Swift.min(1.0, offset))
+        let targetNormalized = Swift.max(0.0, Swift.min(1.0, builtin + clampedOffset))
+        let target = Int(round(targetNormalized * Double(maxValue)))
+        let clampedCurrent = Swift.max(0, Swift.min(maxValue, current))
+
+        guard target != clampedCurrent else { return nil }
+
+        let threshold = Swift.max(1, minStep)
+        let delta = abs(target - clampedCurrent)
+        if delta < threshold && target != 0 && target != maxValue {
+            return nil
+        }
+        return target
+    }
+
     /// Converts a Quartz top-left window rect into its Cocoa bottom-left center point.
     public static func cocoaWindowCenter(
         quartzOrigin: CGPoint,
