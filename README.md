@@ -24,7 +24,7 @@ macOS doesn't natively support controlling hardware backlight brightness on thir
 - **Apple Silicon Mac** (M1 / M2 / M3 / M4 series)
 - **macOS 14.0+** (with native Liquid Glass UI on macOS 26+)
 - **External monitor** — hardware backlight control via DDC/CI when supported (usually enabled by default on USB-C / DisplayPort / HDMI monitors), or automatic software gamma fallback otherwise
-- Xcode Command Line Tools (`swift`, `codesign`, `iconutil`) to build from source
+- Xcode (`swift`, `codesign`, `actool`) to build from source and compile `AppIcon.icon`
 
 ## Build & Install
 

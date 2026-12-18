@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="rimConcave" cx="512" cy="634" r="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0%"   stop-color="#14223D" stop-opacity="0.0"/>
+      <stop offset="76%"  stop-color="#14223D" stop-opacity="0.0"/>
+      <stop offset="85%"  stop-color="#14223D" stop-opacity="0.04"/>
+      <stop offset="92%"  stop-color="#14223D" stop-opacity="0.11"/>
+      <stop offset="97%"  stop-color="#14223D" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#14223D" stop-opacity="0.29"/>
+    </radialGradient>
+  </defs>
+  <path d="M 145.854 739.728 A 384.000 384.000 0 1 1 878.146 739.728 A 36.000 36.000 0 0 1 811.359 744.445 A 332.000 332.000 0 0 0 212.641 744.445 A 36.000 36.000 0 0 1 145.854 739.728 Z" fill="url(#rimConcave)"/>
+</svg>
