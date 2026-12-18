@@ -41,31 +41,71 @@ struct ManagedDisplay: Identifiable, Equatable {
 final class DisplayManager: ObservableObject {
     @Published private(set) var displays: [ManagedDisplay] = []
     @Published private(set) var activeDisplayID: CGDirectDisplayID?
+    @Published private(set) var builtinAutoBrightnessEnabled: Bool = true
     @Published var activeMode: ActiveMonitorMode {
         didSet {
             UserDefaults.standard.set(activeMode.rawValue, forKey: Self.modeDefaultsKey)
             refreshActiveDisplay()
         }
     }
+    @Published var syncExternalAutoBrightness: Bool {
+        didSet {
+            guard syncExternalAutoBrightness != oldValue else { return }
+            UserDefaults.standard.set(syncExternalAutoBrightness, forKey: Self.autoBrightnessSyncDefaultsKey)
+            handleAutoBrightnessSyncToggled(enabled: syncExternalAutoBrightness)
+        }
+    }
+
+    var hasExternalDisplays: Bool {
+        displays.contains { !$0.isBuiltin }
+    }
+
+    var isBuiltinDisplayAvailableForSync: Bool {
+        activeBuiltinDisplayID() != nil
+    }
+
+    var isAutoBrightnessSyncActive: Bool {
+        autoBrightnessSyncState != .disabled && autoBrightnessSyncState != .pausedBuiltinOffline && hasExternalDisplays
+    }
+
+    var autoBrightnessSyncState: AutoBrightnessSyncState {
+        AutoBrightnessPolicy.syncState(
+            enabled: syncExternalAutoBrightness,
+            builtinAvailable: isBuiltinDisplayAvailableForSync,
+            builtinAutoBrightnessEnabled: builtinAutoBrightnessEnabled
+        )
+    }
 
     private static let modeDefaultsKey = "lux.activeMonitorMode"
+    private static let autoBrightnessSyncDefaultsKey = "lux.syncExternalAutoBrightness"
+    private static let autoBrightnessOffsetsDefaultsKey = "lux.softwareAutoBrightnessOffsets"
+    private static let syncThrottleInterval: TimeInterval = 0.08
 
     private var ddcServices: [CGDirectDisplayID: DDCService] = [:]
     private var writeGeneration: [CGDirectDisplayID: UInt64] = [:]
+    private var offsetStore = AutoBrightnessOffsetStore()
+    private var builtinObserverToken: PrivateDisplayBridge.BrightnessObserverToken?
+    private var syncThrottleWorkItem: DispatchWorkItem?
     private var reconfigWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var isSystemSleeping = false
     private let hud = BrightnessHUDController()
     private let softwareBrightness = SoftwareBrightnessController()
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.modeDefaultsKey)
         self.activeMode = saved.flatMap(ActiveMonitorMode.init(rawValue:)) ?? .mouse
+        self.syncExternalAutoBrightness = UserDefaults.standard.bool(forKey: Self.autoBrightnessSyncDefaultsKey)
+        let savedOffsets = UserDefaults.standard.dictionary(forKey: Self.autoBrightnessOffsetsDefaultsKey) as? [String: Double] ?? [:]
+        self.offsetStore = AutoBrightnessOffsetStore(offsets: savedOffsets)
         setupObservers()
         refreshDisplays()
     }
 
     func shutdown() {
         reconfigWorkItem?.cancel()
+        syncThrottleWorkItem?.cancel()
+        stopBuiltinBrightnessObserver()
         CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque())
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -115,24 +155,34 @@ final class DisplayManager: ObservableObject {
                 }
 
                 let fallbackCur = existing?.brightness ?? 100
-                let fallbackMax = existing?.maxBrightness ?? 100
+                let fallbackMax = syncExternalAutoBrightness ? 100 : (existing?.maxBrightness ?? 100)
                 nextDisplays.append(ManagedDisplay(
                     id: id,
                     name: name,
                     controlMode: initialMode,
-                    brightness: fallbackCur,
+                    brightness: min(fallbackCur, fallbackMax),
                     maxBrightness: fallbackMax
                 ))
             }
         }
 
+        isSystemSleeping = false
         self.displays = nextDisplays
-        for display in nextDisplays where display.isSoftwareControlled {
+        for display in nextDisplays where display.isSoftwareControlled || syncExternalAutoBrightness {
             softwareBrightness.reapplyIfActive(for: display.id)
         }
 
+        refreshBuiltinAutoBrightnessStatus()
+        updateBuiltinBrightnessObserver()
+
+        if syncExternalAutoBrightness {
+            syncExternalDisplaysToBuiltin(force: true)
+        }
+
         refreshActiveDisplay()
-        refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
+        if AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: syncExternalAutoBrightness) {
+            refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
+        }
     }
 
     func refreshBuiltinBrightness() {
@@ -144,11 +194,16 @@ final class DisplayManager: ObservableObject {
                 }
             }
         }
+        refreshBuiltinAutoBrightnessStatus()
     }
 
     /// Non-blocking async DDC probe/read for external monitors.
     /// Automatically upgrades to hardware DDC if responsive, or falls back to software gamma dimming if DDC NACKs.
     func refreshExternalBrightnessAsync(includeSoftwareDisplays: Bool = false) {
+        guard AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: syncExternalAutoBrightness) else {
+            return
+        }
+
         for (id, service) in ddcServices {
             if !includeSoftwareDisplays,
                let display = displays.first(where: { $0.id == id }),
@@ -160,16 +215,18 @@ final class DisplayManager: ObservableObject {
                 let reading = service.readBrightness()
                 Task { @MainActor [weak self] in
                     guard let self,
+                          AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: self.syncExternalAutoBrightness),
                           let idx = self.displays.firstIndex(where: { $0.id == id }) else {
                         return
                     }
 
+                    let userModifiedInFlight = (self.writeGeneration[id] ?? 0) != startGen
                     if let reading {
                         if self.displays[idx].controlMode == .software {
                             self.softwareBrightness.restore(displayID: id)
                             self.displays[idx].controlMode = .ddc
                         }
-                        if (self.writeGeneration[id] ?? 0) == startGen {
+                        if !userModifiedInFlight {
                             let clampedCur = min(reading.current, reading.max)
                             if self.displays[idx].brightness != clampedCur {
                                 self.displays[idx].brightness = clampedCur
@@ -179,7 +236,6 @@ final class DisplayManager: ObservableObject {
                             }
                         }
                     } else {
-                        let userModifiedInFlight = (self.writeGeneration[id] ?? 0) != startGen
                         self.fallbackToSoftware(displayID: id, applyCurrentLevel: userModifiedInFlight)
                     }
                 }
@@ -307,6 +363,7 @@ final class DisplayManager: ObservableObject {
         )
 
         applyExternalBrightness(nextValue, at: idx)
+        recordManualExternalOffset(at: idx)
 
         let screen = NSScreen.screens.first(where: { $0.displayID == target.id })
         hud.show(
@@ -331,17 +388,26 @@ final class DisplayManager: ObservableObject {
             PrivateDisplayBridge.setBuiltinBrightness(for: displayID, value: normalized)
         } else {
             applyExternalBrightness(clamped, at: idx)
+            recordManualExternalOffset(at: idx)
         }
     }
 
-    private func applyExternalBrightness(_ value: Int, at idx: Int) {
+    private func applyExternalBrightness(_ value: Int, at idx: Int, forceSoftware: Bool = false) {
+        guard !displays[idx].isBuiltin else { return }
         let displayID = displays[idx].id
+        let channel = AutoBrightnessPolicy.controlChannel(
+            autoBrightnessEnabled: syncExternalAutoBrightness,
+            supportsHardwareDDC: displays[idx].supportsDDC
+        )
+        if channel == .softwareGamma {
+            displays[idx].maxBrightness = 100
+        }
         let clamped = max(0, min(displays[idx].maxBrightness, value))
         writeGeneration[displayID, default: 0] &+= 1
         displays[idx].brightness = clamped
 
-        switch displays[idx].controlMode {
-        case .ddc:
+        switch channel {
+        case .hardwareDDC:
             if let service = ddcServices[displayID] {
                 service.setBrightnessCoalesced(clamped) { [weak self] in
                     Task { @MainActor [weak self] in
@@ -351,10 +417,12 @@ final class DisplayManager: ObservableObject {
             } else {
                 fallbackToSoftware(displayID: displayID, applyCurrentLevel: true)
             }
-        case .software:
-            softwareBrightness.setBrightness(normalized: displays[idx].normalizedBrightness, for: displayID)
-        case .builtin:
-            break
+        case .softwareGamma:
+            softwareBrightness.setBrightness(
+                normalized: displays[idx].normalizedBrightness,
+                for: displayID,
+                force: forceSoftware
+            )
         }
     }
 
@@ -374,6 +442,185 @@ final class DisplayManager: ObservableObject {
         }
     }
 
+    // MARK: - Built-in Retina Auto-Brightness Sync (Software-Only)
+
+    func syncOffsetPercentage(for displayID: CGDirectDisplayID) -> Int? {
+        offsetStore.offsetPercentage(for: displayPersistenceKey(for: displayID))
+    }
+
+    private func handleAutoBrightnessSyncToggled(enabled: Bool) {
+        if enabled {
+            for idx in displays.indices where !displays[idx].isBuiltin {
+                displays[idx].maxBrightness = 100
+                displays[idx].brightness = 100
+            }
+            refreshBuiltinAutoBrightnessStatus()
+            updateBuiltinBrightnessObserver()
+            syncExternalDisplaysToBuiltin(force: true)
+        } else {
+            syncThrottleWorkItem?.cancel()
+            syncThrottleWorkItem = nil
+            stopBuiltinBrightnessObserver()
+
+            // Restore unmodified ColorSync gamma tables on hardware-DDC external monitors
+            // and re-read their untouched hardware brightness.
+            for display in displays where !display.isBuiltin {
+                let hasDDC = ddcServices[display.id] != nil
+                if AutoBrightnessPolicy.shouldRestoreSoftwareGammaOnDisable(hasHardwareDDCService: hasDDC) {
+                    softwareBrightness.restore(displayID: display.id)
+                }
+            }
+            refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
+        }
+    }
+
+    private func refreshBuiltinAutoBrightnessStatus() {
+        guard let builtinID = activeBuiltinDisplayID() else { return }
+        if let enabled = PrivateDisplayBridge.isBuiltinAutoBrightnessEnabled(for: builtinID) {
+            if builtinAutoBrightnessEnabled != enabled {
+                builtinAutoBrightnessEnabled = enabled
+            }
+        }
+    }
+
+    private func updateBuiltinBrightnessObserver() {
+        guard syncExternalAutoBrightness,
+              let builtinID = activeBuiltinDisplayID() else {
+            stopBuiltinBrightnessObserver()
+            return
+        }
+
+        if let existing = builtinObserverToken, existing.displayID == builtinID {
+            return
+        }
+
+        stopBuiltinBrightnessObserver()
+        builtinObserverToken = PrivateDisplayBridge.registerBuiltinBrightnessObserver(for: builtinID) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleBuiltinBrightnessNotification(displayID: builtinID)
+            }
+        }
+    }
+
+    private func stopBuiltinBrightnessObserver() {
+        if let token = builtinObserverToken {
+            PrivateDisplayBridge.unregisterBuiltinBrightnessObserver(token)
+            builtinObserverToken = nil
+        }
+    }
+
+    private func handleBuiltinBrightnessNotification(displayID: CGDirectDisplayID) {
+        guard syncExternalAutoBrightness, !isSystemSleeping else { return }
+        guard activeBuiltinDisplayID() == displayID else {
+            stopBuiltinBrightnessObserver()
+            return
+        }
+        guard let raw = PrivateDisplayBridge.getBuiltinBrightness(for: displayID) else { return }
+
+        let pct = Int(round(Double(raw) * 100.0))
+        if let idx = displays.firstIndex(where: { $0.id == displayID }),
+           displays[idx].brightness != pct {
+            displays[idx].brightness = pct
+        }
+
+        scheduleCoalescedExternalSync()
+    }
+
+    private func scheduleCoalescedExternalSync() {
+        guard syncThrottleWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncThrottleWorkItem = nil
+                self.syncExternalDisplaysToBuiltin()
+            }
+        }
+        syncThrottleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.syncThrottleInterval, execute: work)
+    }
+
+    private func syncExternalDisplaysToBuiltin(force: Bool = false) {
+        guard syncExternalAutoBrightness, !isSystemSleeping,
+              let builtinID = activeBuiltinDisplayID(),
+              let raw = PrivateDisplayBridge.getBuiltinBrightness(for: builtinID) else {
+            return
+        }
+
+        let builtinNormalized = Double(raw)
+        let pct = Int(round(builtinNormalized * 100.0))
+        if let builtinIdx = displays.firstIndex(where: { $0.id == builtinID }),
+           displays[builtinIdx].brightness != pct {
+            displays[builtinIdx].brightness = pct
+        }
+
+        for idx in displays.indices where !displays[idx].isBuiltin {
+            syncExternalDisplay(at: idx, builtinNormalized: builtinNormalized, force: force)
+        }
+    }
+
+    private func syncExternalDisplay(at idx: Int, builtinNormalized: Double, force: Bool = false) {
+        guard displays.indices.contains(idx), !displays[idx].isBuiltin else { return }
+        displays[idx].maxBrightness = 100
+        let display = displays[idx]
+        let key = displayPersistenceKey(for: display.id)
+
+        guard let target = offsetStore.targetBrightness(
+            for: key,
+            builtinNormalized: builtinNormalized,
+            current: display.brightness,
+            force: force
+        ) else {
+            return
+        }
+
+        applyExternalBrightness(target, at: idx, forceSoftware: force)
+    }
+
+    private func recordManualExternalOffset(at idx: Int) {
+        guard syncExternalAutoBrightness,
+              displays.indices.contains(idx), !displays[idx].isBuiltin,
+              let builtinNormalized = currentBuiltinNormalizedBrightness() else {
+            return
+        }
+
+        let key = displayPersistenceKey(for: displays[idx].id)
+        offsetStore.recordManualAdjustment(
+            externalNormalized: displays[idx].normalizedBrightness,
+            builtinNormalized: builtinNormalized,
+            for: key
+        )
+        UserDefaults.standard.set(offsetStore.offsets, forKey: Self.autoBrightnessOffsetsDefaultsKey)
+    }
+
+    private func currentBuiltinNormalizedBrightness() -> Double? {
+        guard let builtinID = activeBuiltinDisplayID() else { return nil }
+        if let raw = PrivateDisplayBridge.getBuiltinBrightness(for: builtinID) {
+            return Double(raw)
+        }
+        return displays.first(where: { $0.id == builtinID })?.normalizedBrightness
+    }
+
+    /// Returns the built-in display ID only when online, active, and awake (returns `nil` in clamshell mode).
+    private func activeBuiltinDisplayID() -> CGDirectDisplayID? {
+        guard let builtin = displays.first(where: { $0.isBuiltin }) else { return nil }
+        let id = builtin.id
+        guard CGDisplayIsOnline(id) != 0,
+              CGDisplayIsActive(id) != 0,
+              CGDisplayIsAsleep(id) == 0 else {
+            return nil
+        }
+        return id
+    }
+
+    private func displayPersistenceKey(for displayID: CGDirectDisplayID) -> String {
+        AutoBrightnessPolicy.displayPersistenceKey(
+            vendor: CGDisplayVendorNumber(displayID),
+            model: CGDisplayModelNumber(displayID),
+            serial: CGDisplaySerialNumber(displayID),
+            fallbackID: displayID
+        )
+    }
+
     // MARK: - System Observers
 
     private func setupObservers() {
@@ -383,6 +630,21 @@ final class DisplayManager: ObservableObject {
         )
 
         let nc = NSWorkspace.shared.notificationCenter
+        let sleepNames: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ]
+        for name in sleepNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isSystemSleeping = true
+                    self?.syncThrottleWorkItem?.cancel()
+                    self?.syncThrottleWorkItem = nil
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
         let wakeNames: [NSNotification.Name] = [
             NSWorkspace.didWakeNotification,
             NSWorkspace.screensDidWakeNotification

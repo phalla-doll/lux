@@ -28,6 +28,8 @@ struct PopoverView: View {
                         DisplayRow(
                             display: display,
                             isActive: display.id == displayManager.activeDisplayID,
+                            isAutoSynced: !display.isBuiltin && displayManager.isAutoBrightnessSyncActive,
+                            syncOffsetPercent: displayManager.syncOffsetPercentage(for: display.id),
                             onChange: { newValue in
                                 displayManager.setBrightness(newValue, for: display.id)
                             }
@@ -114,6 +116,27 @@ struct PopoverView: View {
                 .frame(width: 130)
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Auto-brightness")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle("", isOn: $displayManager.syncExternalAutoBrightness)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                .help("Dims external monitors in software using the built-in Retina sensor without changing monitor hardware settings — so unplugging or switching to another input stays normal.")
+
+                if let hint = autoBrightnessStatusHint {
+                    Text(hint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             HStack {
                 Toggle("Launch at login", isOn: Binding(
                     get: { launchAtLogin },
@@ -137,6 +160,19 @@ struct PopoverView: View {
         }
     }
 
+    private var autoBrightnessStatusHint: String? {
+        switch displayManager.autoBrightnessSyncState {
+        case .disabled:
+            return nil
+        case .pausedBuiltinOffline:
+            return "Paused while built-in display is offline"
+        case .waitingForSystemAutoBrightness:
+            return "Enable Auto-Brightness on built-in display in System Settings"
+        case .active:
+            return "Software dimming · monitor OSD untouched"
+        }
+    }
+
     private func toggleLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -154,7 +190,17 @@ struct PopoverView: View {
 private struct DisplayRow: View {
     let display: ManagedDisplay
     let isActive: Bool
+    let isAutoSynced: Bool
+    let syncOffsetPercent: Int?
     let onChange: (Int) -> Void
+
+    private var autoSyncTooltip: String {
+        if let offset = syncOffsetPercent, offset != 0 {
+            let sign = offset > 0 ? "+" : ""
+            return "Software auto-brightness synced with built-in Retina sensor (\(sign)\(offset)% offset). Monitor hardware OSD is left untouched."
+        }
+        return "Software auto-brightness synced with built-in Retina sensor. Monitor hardware OSD is left untouched."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -177,7 +223,15 @@ private struct DisplayRow: View {
                         .foregroundStyle(Color.accentColor)
                 }
 
-                if display.isSoftwareControlled {
+                if isAutoSynced {
+                    Text("Auto")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        .foregroundStyle(.secondary)
+                        .help(autoSyncTooltip)
+                } else if display.isSoftwareControlled {
                     Text("Software")
                         .font(.system(size: 9.5, weight: .medium))
                         .padding(.horizontal, 5)
