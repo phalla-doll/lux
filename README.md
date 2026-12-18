@@ -1,6 +1,16 @@
-# Lux
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png" />
+    <img src="assets/logo-light.png" alt="Lux app icon" width="128" height="128" />
+  </picture>
+</p>
 
-A minimal, native macOS brightness controller for Apple Silicon Macs and external DDC/CI monitors — built as a zero-bloat alternative to heavier display utilities like BetterDisplay.
+<h1 align="center">Lux</h1>
+
+<p align="center">
+  A minimal, native macOS brightness controller for Apple Silicon Macs and external DDC/CI monitors — built as a zero-bloat alternative to heavier display utilities like BetterDisplay.
+</p>
 
 ## Why Lux?
 
