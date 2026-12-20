@@ -1,3 +1,4 @@
+import LuxCore
 import ServiceManagement
 import SwiftUI
 
@@ -32,6 +33,12 @@ struct PopoverView: View {
                             syncOffsetPercent: displayManager.syncOffsetPercentage(for: display.id),
                             onChange: { newValue in
                                 displayManager.setBrightness(newValue, for: display.id)
+                            },
+                            onToggleHiDPI: {
+                                displayManager.toggleHiDPI(for: display.id)
+                            },
+                            onSelectHiDPIResolution: { option in
+                                displayManager.selectHiDPIResolution(option, for: display.id)
                             }
                         )
                     }
@@ -43,9 +50,10 @@ struct PopoverView: View {
             controlsFooter
         }
         .padding(14)
-        .frame(width: 286)
+        .frame(width: 296)
         .onAppear {
             displayManager.refreshAllBrightness()
+            displayManager.refreshHiDPIStates()
             displayManager.refreshActiveDisplay()
             keyTap.refreshPermissionAndStart()
             launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -193,6 +201,8 @@ private struct DisplayRow: View {
     let isAutoSynced: Bool
     let syncOffsetPercent: Int?
     let onChange: (Int) -> Void
+    let onToggleHiDPI: () -> Void
+    let onSelectHiDPIResolution: (HiDPIResolutionOption) -> Void
 
     private var autoSyncTooltip: String {
         if let offset = syncOffsetPercent, offset != 0 {
@@ -200,6 +210,23 @@ private struct DisplayRow: View {
             return "Software auto-brightness synced with built-in Retina sensor (\(sign)\(offset)% offset). Monitor hardware OSD is left untouched."
         }
         return "Software auto-brightness synced with built-in Retina sensor. Monitor hardware OSD is left untouched."
+    }
+
+    private var hiDPITooltip: String {
+        switch display.hiDPI.capability {
+        case .native:
+            if display.hiDPI.isEnabled {
+                return "Native HiDPI active: \(display.hiDPI.activeResolutionLabel) (\(display.hiDPI.activePixelWidth) × \(display.hiDPI.activePixelHeight) px). Click to switch scaled resolutions or disable."
+            }
+            return "Native HiDPI supported (currently \(display.hiDPI.activeResolutionLabel) LoDPI). Click to enable."
+        case .virtualFallback:
+            if display.hiDPI.isEnabled {
+                return "Virtual HiDPI active: \(display.hiDPI.activeResolutionLabel) (\(display.hiDPI.activePixelWidth) × \(display.hiDPI.activePixelHeight) px). Mirroring disables HDCP/DRM playback."
+            }
+            return "Virtual HiDPI supported via virtual display mirroring (disables HDCP/DRM while active). Click to enable."
+        case .unsupported(let reason):
+            return reason.explanation
+        }
     }
 
     var body: some View {
@@ -241,7 +268,9 @@ private struct DisplayRow: View {
                         .help("Monitor didn't respond to hardware DDC/CI — using smooth ColorSync gamma dimming.")
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                hiDPIControl
 
                 Text("\(display.percentage)%")
                     .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -264,6 +293,78 @@ private struct DisplayRow: View {
                 )
                 .tint(.primary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var hiDPIControl: some View {
+        switch display.hiDPI.capability {
+        case .native(let options), .virtualFallback(let options):
+            let isVirtual = display.hiDPI.capability.isVirtualFallback
+            Menu {
+                Button(display.hiDPI.isEnabled ? "Disable HiDPI" : "Enable HiDPI") {
+                    onToggleHiDPI()
+                }
+
+                Text(isVirtual ? "Virtual Mirror · disables HDCP/DRM" : "Native HiDPI · \(display.hiDPI.activeResolutionLabel)")
+                    .font(.caption)
+
+                Divider()
+
+                Section("Scaled HiDPI Resolutions") {
+                    ForEach(options) { option in
+                        let isSelected = display.hiDPI.isEnabled
+                            && display.hiDPI.activeWidth == option.width
+                            && display.hiDPI.activeHeight == option.height
+                        Button {
+                            onSelectHiDPIResolution(option)
+                        } label: {
+                            if isSelected {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 2) {
+                    Text("HiDPI")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .semibold))
+                }
+                .font(.system(size: 9.5, weight: display.hiDPI.isEnabled ? .semibold : .medium))
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule().fill(
+                        display.hiDPI.isEnabled
+                            ? Color.accentColor.opacity(0.16)
+                            : Color.secondary.opacity(0.14)
+                    )
+                )
+                .foregroundStyle(display.hiDPI.isEnabled ? Color.accentColor : .secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(hiDPITooltip)
+
+        case .unsupported:
+            // Keep disabled indicator wrapped in a non-disabled container so tooltips always show on hover.
+            Group {
+                Button {} label: {
+                    Text("HiDPI")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.secondary.opacity(0.08)))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .disabled(true)
+            }
+            .help(hiDPITooltip)
         }
     }
 }

@@ -23,6 +23,7 @@ struct ManagedDisplay: Identifiable, Equatable {
     var controlMode: DisplayControlMode
     var brightness: Int
     var maxBrightness: Int
+    var hiDPI: HiDPIState
 
     var isBuiltin: Bool { controlMode == .builtin }
     var supportsDDC: Bool { controlMode == .ddc }
@@ -89,8 +90,10 @@ final class DisplayManager: ObservableObject {
     private var reconfigWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isSystemSleeping = false
+    private var suppressReconfigUntil: Date = .distantPast
     private let hud = BrightnessHUDController()
     private let softwareBrightness = SoftwareBrightnessController()
+    private let hiDPIController = HiDPIController()
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.modeDefaultsKey)
@@ -98,6 +101,9 @@ final class DisplayManager: ObservableObject {
         self.syncExternalAutoBrightness = UserDefaults.standard.bool(forKey: Self.autoBrightnessSyncDefaultsKey)
         let savedOffsets = UserDefaults.standard.dictionary(forKey: Self.autoBrightnessOffsetsDefaultsKey) as? [String: Double] ?? [:]
         self.offsetStore = AutoBrightnessOffsetStore(offsets: savedOffsets)
+        self.hiDPIController.onVirtualDisplayTerminated = { [weak self] in
+            self?.refreshDisplays()
+        }
         setupObservers()
         refreshDisplays()
     }
@@ -111,6 +117,7 @@ final class DisplayManager: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        hiDPIController.teardownAll()
         softwareBrightness.restoreAll()
     }
 
@@ -120,7 +127,10 @@ final class DisplayManager: ObservableObject {
         var count: UInt32 = 0
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return }
-        let onlineIDs = Array(ids.prefix(Int(count)))
+        let rawOnlineIDs = Array(ids.prefix(Int(count)))
+
+        hiDPIController.pruneDisconnected(onlineIDs: Set(rawOnlineIDs))
+        let onlineIDs = rawOnlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
 
         softwareBrightness.pruneDisconnected(onlineIDs: Set(onlineIDs))
 
@@ -132,8 +142,11 @@ final class DisplayManager: ObservableObject {
 
         for id in onlineIDs {
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
-            let screenName = NSScreen.screens.first(where: { $0.displayID == id })?.localizedName
-            let name = screenName ?? PrivateDisplayBridge.productName(for: id) ?? (isBuiltin ? "Built-in Display" : "External Display")
+            let existing = existingByID[id]
+            let isVirtualMirrored = hiDPIController.hasActiveVirtualMirror(for: id)
+            let screenName = isVirtualMirrored ? nil : NSScreen.screens.first(where: { $0.displayID == id })?.localizedName
+            let name = screenName ?? existing?.name ?? PrivateDisplayBridge.productName(for: id) ?? (isBuiltin ? "Built-in Display" : "External Display")
+            var hiDPIState = hiDPIController.inspect(displayID: id, isBuiltin: isBuiltin)
 
             if isBuiltin {
                 let raw = PrivateDisplayBridge.getBuiltinBrightness(for: id) ?? 0.5
@@ -143,10 +156,21 @@ final class DisplayManager: ObservableObject {
                     name: name,
                     controlMode: .builtin,
                     brightness: pct,
-                    maxBrightness: 100
+                    maxBrightness: 100,
+                    hiDPI: hiDPIState
                 ))
             } else {
-                let existing = existingByID[id]
+                let persistenceKey = displayPersistenceKey(for: id)
+                if hiDPIController.restoreVirtualHiDPIIfNeeded(
+                    for: id,
+                    state: hiDPIState,
+                    displayName: name,
+                    persistenceKey: persistenceKey
+                ) {
+                    suppressReconfigUntil = Date().addingTimeInterval(2.0)
+                    hiDPIState = hiDPIController.inspect(displayID: id, isBuiltin: false)
+                }
+
                 let initialMode: DisplayControlMode
                 if let existing {
                     initialMode = existing.controlMode
@@ -161,7 +185,8 @@ final class DisplayManager: ObservableObject {
                     name: name,
                     controlMode: initialMode,
                     brightness: min(fallbackCur, fallbackMax),
-                    maxBrightness: fallbackMax
+                    maxBrightness: fallbackMax,
+                    hiDPI: hiDPIState
                 ))
             }
         }
@@ -248,6 +273,68 @@ final class DisplayManager: ObservableObject {
         refreshExternalBrightnessAsync(includeSoftwareDisplays: false)
     }
 
+    func refreshHiDPIStates() {
+        for idx in displays.indices {
+            let display = displays[idx]
+            let updated = hiDPIController.inspect(displayID: display.id, isBuiltin: display.isBuiltin)
+            if displays[idx].hiDPI != updated {
+                displays[idx].hiDPI = updated
+            }
+        }
+    }
+
+    // MARK: - HiDPI Scaling Control
+
+    func toggleHiDPI(for displayID: CGDirectDisplayID) {
+        guard let idx = displays.firstIndex(where: { $0.id == displayID }),
+              displays[idx].hiDPI.isSupported else {
+            return
+        }
+        let display = displays[idx]
+        let key = displayPersistenceKey(for: displayID)
+        suppressReconfigUntil = Date().addingTimeInterval(2.0)
+        if hiDPIController.toggleHiDPI(
+            for: displayID,
+            currentState: display.hiDPI,
+            displayName: display.name,
+            persistenceKey: key
+        ) {
+            displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.refreshHiDPIStates()
+                self?.refreshActiveDisplay()
+            }
+        }
+    }
+
+    func selectHiDPIResolution(_ option: HiDPIResolutionOption, for displayID: CGDirectDisplayID) {
+        guard let idx = displays.firstIndex(where: { $0.id == displayID }),
+              displays[idx].hiDPI.isSupported else {
+            return
+        }
+        let display = displays[idx]
+        if display.hiDPI.isEnabled,
+           display.hiDPI.activeWidth == option.width,
+           display.hiDPI.activeHeight == option.height {
+            return
+        }
+        let key = displayPersistenceKey(for: displayID)
+        suppressReconfigUntil = Date().addingTimeInterval(2.0)
+        if hiDPIController.selectResolution(
+            option,
+            for: displayID,
+            currentState: display.hiDPI,
+            displayName: display.name,
+            persistenceKey: key
+        ) {
+            displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.refreshHiDPIStates()
+                self?.refreshActiveDisplay()
+            }
+        }
+    }
+
     @discardableResult
     func refreshActiveDisplay() -> CGDirectDisplayID? {
         let resolved = resolveActiveDisplayID()
@@ -272,13 +359,13 @@ final class DisplayManager: ObservableObject {
     private func mouseDisplayID() -> CGDirectDisplayID? {
         let mouse = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
-            return screen.displayID
+            return hiDPIController.physicalDisplayID(for: screen.displayID)
         }
         let closest = NSScreen.screens.min { a, b in
             BrightnessMath.distanceSquared(from: mouse, to: a.frame)
                 < BrightnessMath.distanceSquared(from: mouse, to: b.frame)
         }
-        return closest?.displayID
+        return closest.map { hiDPIController.physicalDisplayID(for: $0.displayID) }
     }
 
     private func focusedWindowDisplayID() -> CGDirectDisplayID? {
@@ -330,7 +417,7 @@ final class DisplayManager: ObservableObject {
         }
 
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-            return screen.displayID
+            return hiDPIController.physicalDisplayID(for: screen.displayID)
         }
         return nil
     }
@@ -365,7 +452,8 @@ final class DisplayManager: ObservableObject {
         applyExternalBrightness(nextValue, at: idx)
         recordManualExternalOffset(at: idx)
 
-        let screen = NSScreen.screens.first(where: { $0.displayID == target.id })
+        let screenID = hiDPIController.screenDisplayID(for: target.id)
+        let screen = NSScreen.screens.first(where: { $0.displayID == screenID || $0.displayID == target.id })
         hud.show(
             displayName: target.name,
             normalizedValue: displays[idx].normalizedBrightness,
@@ -663,11 +751,26 @@ final class DisplayManager: ObservableObject {
         reconfigWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                self?.refreshDisplays()
+                guard let self else { return }
+                if Date() < self.suppressReconfigUntil && !self.physicalDisplaySetChanged() {
+                    self.refreshHiDPIStates()
+                    self.refreshActiveDisplay()
+                } else {
+                    self.refreshDisplays()
+                }
             }
         }
         reconfigWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func physicalDisplaySetChanged() -> Bool {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return true }
+        let currentPhysical = Set(ids.prefix(Int(count)).filter { !hiDPIController.isOwnedVirtualDisplay($0) })
+        let knownPhysical = Set(displays.map(\.id))
+        return currentPhysical != knownPhysical
     }
 }
 
