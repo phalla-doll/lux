@@ -321,37 +321,32 @@ private struct DisplayRow: View {
                     .truncationMode(.tail)
 
                 if isActive {
-                    HStack(spacing: 3.5) {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .frame(width: 5, height: 5)
-                        Text("Active")
-                    }
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.9))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.20)))
-                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.5))
-                    .fixedSize()
+                    Text("Active")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
 
                 if isAutoSynced {
+                    if isActive {
+                        Text("·")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
                     Text("Auto")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(.tertiary)
                         .fixedSize()
                         .help(autoSyncTooltip)
                 } else if display.isSoftwareControlled {
+                    if isActive {
+                        Text("·")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
                     Text("Software")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(.tertiary)
                         .fixedSize()
                         .help("Monitor didn't respond to hardware DDC/CI — using smooth ColorSync gamma dimming.")
                 }
@@ -417,11 +412,9 @@ private struct DisplayRow: View {
             // Keep disabled external-display indicator wrapped in a non-disabled container so tooltips show on hover.
             Group {
                 Text("HiDPI")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.primary.opacity(0.05)))
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundStyle(.quaternary)
+                    .padding(.horizontal, 4)
                     .fixedSize()
             }
             .help(hiDPITooltip)
@@ -429,8 +422,8 @@ private struct DisplayRow: View {
     }
 }
 
-/// Custom pill button that presents a native AppKit `NSMenu` directly below the capsule.
-/// Avoids SwiftUI `Menu` stripping custom pill typography/backgrounds and misplacing the chevron on macOS.
+/// Minimal inline button that presents a native AppKit `NSMenu` directly below the control.
+/// Avoids SwiftUI `Menu` stripping custom typography/backgrounds and misplacing the chevron on macOS.
 private struct HiDPIMenuPill: View {
     let state: HiDPIState
     let options: [HiDPIResolutionOption]
@@ -447,19 +440,21 @@ private struct HiDPIMenuPill: View {
         Button {
             presentMenu()
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 2.5) {
                 Text("HiDPI")
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 7, weight: .bold))
-                    .opacity(0.8)
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .opacity(0.75)
             }
-            .font(.system(size: 9.5, weight: .semibold))
+            .font(.system(size: 10.5, weight: state.isEnabled ? .medium : .regular))
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 6.5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Capsule().fill(backgroundColor))
-            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.5))
-            .contentShape(Capsule())
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(backgroundColor)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -470,23 +465,16 @@ private struct HiDPIMenuPill: View {
 
     private var foregroundColor: Color {
         if state.isEnabled {
-            return .primary.opacity(0.95)
+            return .primary.opacity(0.9)
         }
         return isHovered ? .primary : .secondary
     }
 
     private var backgroundColor: Color {
         if state.isEnabled {
-            return Color.accentColor.opacity(isHovered ? 0.28 : 0.20)
+            return Color.primary.opacity(isHovered ? 0.14 : 0.08)
         }
-        return Color.primary.opacity(isHovered ? 0.14 : 0.08)
-    }
-
-    private var borderColor: Color {
-        if state.isEnabled {
-            return Color.accentColor.opacity(0.35)
-        }
-        return Color.primary.opacity(isHovered ? 0.16 : 0.08)
+        return Color.primary.opacity(isHovered ? 0.08 : 0)
     }
 
     private func presentMenu() {
