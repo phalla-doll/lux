@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.keyTap = tap
 
         setupMenuBar(manager: manager, keyTap: tap)
+        manager.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -148,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             displayManager?.refreshAllBrightness()
             displayManager?.refreshHiDPIStates()
             displayManager?.refreshActiveDisplay()
+            displayManager?.refreshDisplaysIfNeeded()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
 

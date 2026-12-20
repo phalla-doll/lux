@@ -20,6 +20,7 @@ enum DisplayControlMode: Equatable {
 struct ManagedDisplay: Identifiable, Equatable {
     let id: CGDirectDisplayID
     let name: String
+    let persistenceKey: String
     var controlMode: DisplayControlMode
     var brightness: Int
     var maxBrightness: Int
@@ -84,18 +85,29 @@ final class DisplayManager: ObservableObject {
 
     private var ddcServices: [CGDirectDisplayID: DDCService] = [:]
     private var writeGeneration: [CGDirectDisplayID: UInt64] = [:]
+    private var inFlightDDCProbes: Set<CGDirectDisplayID> = []
+    private var isDisplayRefreshInFlight = false
+    /// `true` = reuse DDC services, `false` = force fresh services; `nil` = no queued refresh.
+    private var pendingDisplayRefresh: Bool?
     private var offsetStore = AutoBrightnessOffsetStore()
+    private var offsetsPersistenceTask: Task<Void, Never>?
     private var builtinObserverToken: PrivateDisplayBridge.BrightnessObserverToken?
     private var syncThrottleWorkItem: DispatchWorkItem?
     private var reconfigWorkItem: DispatchWorkItem?
+    private var hiDPIRefreshWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isSystemSleeping = false
     private var suppressReconfigUntil: Date = .distantPast
+    private var focusedWindowDisplayIDCache: CGDirectDisplayID?
+    private var isRefreshingFocusedWindowDisplay = false
     private let hud = BrightnessHUDController()
     private let softwareBrightness = SoftwareBrightnessController()
     private let hiDPIController = HiDPIController()
+    private let systemWideAXElement = AXUIElementCreateSystemWide()
 
     init() {
+        // Prevent a busy/hung focused app from stalling background AX queries.
+        AXUIElementSetMessagingTimeout(systemWideAXElement, 0.25)
         let saved = UserDefaults.standard.string(forKey: Self.modeDefaultsKey)
         self.activeMode = saved.flatMap(ActiveMonitorMode.init(rawValue:)) ?? .mouse
         self.syncExternalAutoBrightness = UserDefaults.standard.bool(forKey: Self.autoBrightnessSyncDefaultsKey)
@@ -105,12 +117,32 @@ final class DisplayManager: ObservableObject {
             self?.refreshDisplays()
         }
         setupObservers()
+    }
+
+    /// Starts the initial asynchronous display discovery after the menu bar item is installed.
+    func start() {
+        refreshFocusedWindowDisplayAsync()
         refreshDisplays()
+    }
+
+    /// Ensures a popover opened immediately after launch has display data without queueing duplicates.
+    func refreshDisplaysIfNeeded() {
+        guard displays.isEmpty, !isDisplayRefreshInFlight else { return }
+        refreshDisplays()
+    }
+
+    func invalidateCachedDisplayInspections() {
+        hiDPIController.invalidateAllInspections()
     }
 
     func shutdown() {
         reconfigWorkItem?.cancel()
         syncThrottleWorkItem?.cancel()
+        hiDPIRefreshWorkItem?.cancel()
+        offsetsPersistenceTask?.cancel()
+        offsetsPersistenceTask = nil
+        persistOffsetsNow()
+        inFlightDDCProbes.removeAll()
         stopBuiltinBrightnessObserver()
         CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque())
         for observer in workspaceObservers {
@@ -123,18 +155,86 @@ final class DisplayManager: ObservableObject {
 
     // MARK: - Discovery & Refresh
 
-    func refreshDisplays() {
+    func refreshDisplays(reuseExistingDDC: Bool = true) {
+        if isDisplayRefreshInFlight {
+            if let pending = pendingDisplayRefresh {
+                pendingDisplayRefresh = pending && reuseExistingDDC
+            } else {
+                pendingDisplayRefresh = reuseExistingDDC
+            }
+            return
+        }
+
         var count: UInt32 = 0
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return }
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else {
+            runPendingDisplayRefreshIfNeeded()
+            return
+        }
         let rawOnlineIDs = Array(ids.prefix(Int(count)))
 
         hiDPIController.pruneDisconnected(onlineIDs: Set(rawOnlineIDs))
+        hiDPIController.invalidateAllInspections()
         let onlineIDs = rawOnlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
 
         softwareBrightness.pruneDisconnected(onlineIDs: Set(onlineIDs))
 
-        let services = DDCService.discoverExternalServices(for: onlineIDs)
+        let generation = hiDPIController.currentInspectionGeneration()
+        let existingServices = reuseExistingDDC ? self.ddcServices : [:]
+        let virtualMirroredIDs = Set(onlineIDs.filter { hiDPIController.hasActiveVirtualMirror(for: $0) })
+
+        isDisplayRefreshInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let interval = LuxSignpost.signposter.beginInterval("DisplayDiscoveryAndProbe")
+            defer { LuxSignpost.signposter.endInterval("DisplayDiscoveryAndProbe", interval) }
+
+            var displayLocations: [CGDirectDisplayID: String] = [:]
+            var displayNames: [CGDirectDisplayID: String] = [:]
+            var probes: [CGDirectDisplayID: HiDPIProbeResult] = [:]
+
+            for id in onlineIDs {
+                let info = PrivateDisplayBridge.displayInfo(for: id)
+                if let location = info.location {
+                    displayLocations[id] = location
+                }
+                if let name = info.productName {
+                    displayNames[id] = name
+                }
+                if !virtualMirroredIDs.contains(id) {
+                    probes[id] = HiDPIController.probeInspection(
+                        displayID: id,
+                        isBuiltin: CGDisplayIsBuiltin(id) != 0
+                    )
+                }
+            }
+
+            let services = DDCService.discoverExternalServices(
+                for: onlineIDs,
+                reusing: existingServices,
+                displayLocations: displayLocations
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.completeDisplayRefresh(
+                    onlineIDs: onlineIDs,
+                    services: services,
+                    probes: probes,
+                    displayNames: displayNames,
+                    generation: generation
+                )
+            }
+        }
+    }
+
+    private func completeDisplayRefresh(
+        onlineIDs: [CGDirectDisplayID],
+        services: [CGDirectDisplayID: DDCService],
+        probes: [CGDirectDisplayID: HiDPIProbeResult],
+        displayNames: [CGDirectDisplayID: String],
+        generation: UInt64
+    ) {
+        isDisplayRefreshInFlight = false
         self.ddcServices = services
 
         let existingByID = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
@@ -143,10 +243,18 @@ final class DisplayManager: ObservableObject {
         for id in onlineIDs {
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
             let existing = existingByID[id]
+            let persistenceKey = displayPersistenceKey(for: id)
             let isVirtualMirrored = hiDPIController.hasActiveVirtualMirror(for: id)
             let screenName = isVirtualMirrored ? nil : NSScreen.screens.first(where: { $0.displayID == id })?.localizedName
-            let name = screenName ?? existing?.name ?? PrivateDisplayBridge.productName(for: id) ?? (isBuiltin ? "Built-in Display" : "External Display")
-            var hiDPIState = hiDPIController.inspect(displayID: id, isBuiltin: isBuiltin)
+            let name = screenName ?? existing?.name ?? displayNames[id] ?? (isBuiltin ? "Built-in Display" : "External Display")
+
+            var hiDPIState: HiDPIState
+            if let probe = probes[id],
+               let seeded = hiDPIController.seedProbeIfCurrent(probe, for: id, generation: generation) {
+                hiDPIState = seeded
+            } else {
+                hiDPIState = hiDPIController.inspect(displayID: id, isBuiltin: isBuiltin)
+            }
 
             if isBuiltin {
                 let raw = PrivateDisplayBridge.getBuiltinBrightness(for: id) ?? 0.5
@@ -154,13 +262,13 @@ final class DisplayManager: ObservableObject {
                 nextDisplays.append(ManagedDisplay(
                     id: id,
                     name: name,
+                    persistenceKey: persistenceKey,
                     controlMode: .builtin,
                     brightness: pct,
                     maxBrightness: 100,
                     hiDPI: hiDPIState
                 ))
             } else {
-                let persistenceKey = displayPersistenceKey(for: id)
                 if hiDPIController.restoreVirtualHiDPIIfNeeded(
                     for: id,
                     state: hiDPIState,
@@ -183,6 +291,7 @@ final class DisplayManager: ObservableObject {
                 nextDisplays.append(ManagedDisplay(
                     id: id,
                     name: name,
+                    persistenceKey: persistenceKey,
                     controlMode: initialMode,
                     brightness: min(fallbackCur, fallbackMax),
                     maxBrightness: fallbackMax,
@@ -191,7 +300,6 @@ final class DisplayManager: ObservableObject {
             }
         }
 
-        isSystemSleeping = false
         self.displays = nextDisplays
         for display in nextDisplays where display.isSoftwareControlled || syncExternalAutoBrightness {
             softwareBrightness.reapplyIfActive(for: display.id)
@@ -208,16 +316,30 @@ final class DisplayManager: ObservableObject {
         if AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: syncExternalAutoBrightness) {
             refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
         }
+
+        runPendingDisplayRefreshIfNeeded()
+    }
+
+    private func runPendingDisplayRefreshIfNeeded() {
+        guard let pending = pendingDisplayRefresh else { return }
+        pendingDisplayRefresh = nil
+        refreshDisplays(reuseExistingDDC: pending)
     }
 
     func refreshBuiltinBrightness() {
-        for idx in displays.indices where displays[idx].isBuiltin {
-            if let raw = PrivateDisplayBridge.getBuiltinBrightness(for: displays[idx].id) {
+        var updated = displays
+        var changed = false
+        for idx in updated.indices where updated[idx].isBuiltin {
+            if let raw = PrivateDisplayBridge.getBuiltinBrightness(for: updated[idx].id) {
                 let pct = Int(round(raw * 100.0))
-                if displays[idx].brightness != pct {
-                    displays[idx].brightness = pct
+                if updated[idx].brightness != pct {
+                    updated[idx].brightness = pct
+                    changed = true
                 }
             }
+        }
+        if changed {
+            displays = updated
         }
         refreshBuiltinAutoBrightnessStatus()
     }
@@ -235,12 +357,18 @@ final class DisplayManager: ObservableObject {
                display.isSoftwareControlled {
                 continue
             }
+            if inFlightDDCProbes.contains(id) {
+                continue
+            }
+            inFlightDDCProbes.insert(id)
             let startGen = writeGeneration[id] ?? 0
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let reading = service.readBrightness()
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: self.syncExternalAutoBrightness),
+                    guard let self else { return }
+                    self.inFlightDDCProbes.remove(id)
+                    guard AutoBrightnessPolicy.shouldProbeHardwareDDC(autoBrightnessEnabled: self.syncExternalAutoBrightness),
+                          self.ddcServices[id] === service,
                           let idx = self.displays.firstIndex(where: { $0.id == id }) else {
                         return
                     }
@@ -273,13 +401,22 @@ final class DisplayManager: ObservableObject {
         refreshExternalBrightnessAsync(includeSoftwareDisplays: false)
     }
 
-    func refreshHiDPIStates() {
-        for idx in displays.indices {
-            let display = displays[idx]
+    func refreshHiDPIStates(force: Bool = false) {
+        if force {
+            hiDPIController.invalidateAllInspections()
+        }
+        var updatedDisplays = displays
+        var changed = false
+        for idx in updatedDisplays.indices {
+            let display = updatedDisplays[idx]
             let updated = hiDPIController.inspect(displayID: display.id, isBuiltin: display.isBuiltin)
-            if displays[idx].hiDPI != updated {
-                displays[idx].hiDPI = updated
+            if updatedDisplays[idx].hiDPI != updated {
+                updatedDisplays[idx].hiDPI = updated
+                changed = true
             }
+        }
+        if changed {
+            displays = updatedDisplays
         }
     }
 
@@ -291,19 +428,15 @@ final class DisplayManager: ObservableObject {
             return
         }
         let display = displays[idx]
-        let key = displayPersistenceKey(for: displayID)
         suppressReconfigUntil = Date().addingTimeInterval(2.0)
         if hiDPIController.toggleHiDPI(
             for: displayID,
             currentState: display.hiDPI,
             displayName: display.name,
-            persistenceKey: key
+            persistenceKey: display.persistenceKey
         ) {
             displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.refreshHiDPIStates()
-                self?.refreshActiveDisplay()
-            }
+            scheduleHiDPIRefresh()
         }
     }
 
@@ -318,25 +451,38 @@ final class DisplayManager: ObservableObject {
            display.hiDPI.activeHeight == option.height {
             return
         }
-        let key = displayPersistenceKey(for: displayID)
         suppressReconfigUntil = Date().addingTimeInterval(2.0)
         if hiDPIController.selectResolution(
             option,
             for: displayID,
             currentState: display.hiDPI,
             displayName: display.name,
-            persistenceKey: key
+            persistenceKey: display.persistenceKey
         ) {
             displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.refreshHiDPIStates()
-                self?.refreshActiveDisplay()
+            scheduleHiDPIRefresh()
+        }
+    }
+
+    private func scheduleHiDPIRefresh() {
+        hiDPIRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hiDPIRefreshWorkItem = nil
+                self.refreshHiDPIStates(force: true)
+                self.refreshActiveDisplay()
             }
         }
+        hiDPIRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     @discardableResult
     func refreshActiveDisplay() -> CGDirectDisplayID? {
+        if activeMode == .window {
+            refreshFocusedWindowDisplayAsync()
+        }
         let resolved = resolveActiveDisplayID()
         if activeDisplayID != resolved {
             activeDisplayID = resolved
@@ -369,7 +515,33 @@ final class DisplayManager: ObservableObject {
     }
 
     private func focusedWindowDisplayID() -> CGDirectDisplayID? {
-        let systemWide = AXUIElementCreateSystemWide()
+        focusedWindowDisplayIDCache
+    }
+
+    /// Resolves the focused window's display asynchronously so AX IPC never blocks the key event tap.
+    private func refreshFocusedWindowDisplayAsync() {
+        guard activeMode == .window, !isRefreshingFocusedWindowDisplay else { return }
+        isRefreshingFocusedWindowDisplay = true
+        let ax = SendableAXElement(element: systemWideAXElement)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rawDisplayID = Self.queryFocusedWindowDisplayID(using: ax.element)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingFocusedWindowDisplay = false
+                self.focusedWindowDisplayIDCache = rawDisplayID.map {
+                    self.hiDPIController.physicalDisplayID(for: $0)
+                }
+                let resolved = self.resolveActiveDisplayID()
+                if self.activeDisplayID != resolved {
+                    self.activeDisplayID = resolved
+                }
+            }
+        }
+    }
+
+    nonisolated private static func queryFocusedWindowDisplayID(
+        using systemWide: AXUIElement
+    ) -> CGDirectDisplayID? {
         var appRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
               let appObj = appRef,
@@ -403,23 +575,21 @@ final class DisplayManager: ObservableObject {
         var origin = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posVal, .cgPoint, &origin),
-              AXValueGetValue(sizeVal, .cgSize, &size) else {
+              AXValueGetValue(sizeVal, .cgSize, &size),
+              size.width > 0, size.height > 0 else {
             return nil
         }
 
-        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
-        guard let center = BrightnessMath.cocoaWindowCenter(
-            quartzOrigin: origin,
-            size: size,
-            primaryScreenHeight: primaryHeight
-        ) else {
+        let center = CGPoint(
+            x: origin.x + size.width * 0.5,
+            y: origin.y + size.height * 0.5
+        )
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(center, 1, &displayID, &count) == .success, count > 0 else {
             return nil
         }
-
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-            return hiDPIController.physicalDisplayID(for: screen.displayID)
-        }
-        return nil
+        return displayID
     }
 
     // MARK: - Brightness Control
@@ -532,8 +702,8 @@ final class DisplayManager: ObservableObject {
 
     // MARK: - Built-in Retina Auto-Brightness Sync (Software-Only)
 
-    func syncOffsetPercentage(for displayID: CGDirectDisplayID) -> Int? {
-        offsetStore.offsetPercentage(for: displayPersistenceKey(for: displayID))
+    func syncOffsetPercentage(for display: ManagedDisplay) -> Int? {
+        offsetStore.offsetPercentage(for: display.persistenceKey)
     }
 
     private func handleAutoBrightnessSyncToggled(enabled: Bool) {
@@ -584,8 +754,10 @@ final class DisplayManager: ObservableObject {
 
         stopBuiltinBrightnessObserver()
         builtinObserverToken = PrivateDisplayBridge.registerBuiltinBrightnessObserver(for: builtinID) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleBuiltinBrightnessNotification(displayID: builtinID)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.handleBuiltinBrightnessNotification(displayID: builtinID)
+                }
             }
         }
     }
@@ -617,7 +789,7 @@ final class DisplayManager: ObservableObject {
     private func scheduleCoalescedExternalSync() {
         guard syncThrottleWorkItem == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.syncThrottleWorkItem = nil
                 self.syncExternalDisplaysToBuiltin()
@@ -650,10 +822,9 @@ final class DisplayManager: ObservableObject {
         guard displays.indices.contains(idx), !displays[idx].isBuiltin else { return }
         displays[idx].maxBrightness = 100
         let display = displays[idx]
-        let key = displayPersistenceKey(for: display.id)
 
         guard let target = offsetStore.targetBrightness(
-            for: key,
+            for: display.persistenceKey,
             builtinNormalized: builtinNormalized,
             current: display.brightness,
             force: force
@@ -671,12 +842,30 @@ final class DisplayManager: ObservableObject {
             return
         }
 
-        let key = displayPersistenceKey(for: displays[idx].id)
         offsetStore.recordManualAdjustment(
             externalNormalized: displays[idx].normalizedBrightness,
             builtinNormalized: builtinNormalized,
-            for: key
+            for: displays[idx].persistenceKey
         )
+        scheduleOffsetsPersistence()
+    }
+
+    /// Debounces cfprefsd writes while dragging sliders or holding brightness keys.
+    private func scheduleOffsetsPersistence() {
+        offsetsPersistenceTask?.cancel()
+        offsetsPersistenceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.offsetsPersistenceTask = nil
+            self.persistOffsetsNow()
+        }
+    }
+
+    private func persistOffsetsNow() {
         UserDefaults.standard.set(offsetStore.offsets, forKey: Self.autoBrightnessOffsetsDefaultsKey)
     }
 
@@ -724,7 +913,7 @@ final class DisplayManager: ObservableObject {
         ]
         for name in sleepNames {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.isSystemSleeping = true
                     self?.syncThrottleWorkItem?.cancel()
                     self?.syncThrottleWorkItem = nil
@@ -739,8 +928,22 @@ final class DisplayManager: ObservableObject {
         ]
         for name in wakeNames {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
+                    self?.isSystemSleeping = false
                     self?.scheduleDelayedRefresh(delay: 1.5)
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
+        let focusChangeNames: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification
+        ]
+        for name in focusChangeNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshFocusedWindowDisplayAsync()
                 }
             }
             workspaceObservers.append(token)
@@ -750,13 +953,13 @@ final class DisplayManager: ObservableObject {
     fileprivate func scheduleDelayedRefresh(delay: TimeInterval = 1.2) {
         reconfigWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if Date() < self.suppressReconfigUntil && !self.physicalDisplaySetChanged() {
-                    self.refreshHiDPIStates()
+                    self.refreshHiDPIStates(force: true)
                     self.refreshActiveDisplay()
                 } else {
-                    self.refreshDisplays()
+                    self.refreshDisplays(reuseExistingDDC: false)
                 }
             }
         }
@@ -782,8 +985,13 @@ private func displayReconfigurationCallback(
     guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
     let manager = Unmanaged<DisplayManager>.fromOpaque(userInfo).takeUnretainedValue()
     Task { @MainActor in
+        manager.invalidateCachedDisplayInspections()
         manager.scheduleDelayedRefresh(delay: 1.2)
     }
+}
+
+private struct SendableAXElement: @unchecked Sendable {
+    let element: AXUIElement
 }
 
 extension NSScreen {
