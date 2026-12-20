@@ -64,6 +64,8 @@ Intercepting native brightness keys (`F1`/`F2`) requires macOS **Accessibility**
 3. Enable **Lux**. Key interception activates automatically as soon as permission is granted — no restart needed.
 
 > Note: Menu bar brightness sliders work immediately even without Accessibility permission.
+>
+> **Preserving permissions across rebuilds:** `make build` / `make install` automatically signs `Lux.app` with your first valid `Developer ID Application`, `Apple Development`, or local self-signed Code Signing certificate in Keychain (override with `make install SIGN_IDENTITY="..."`). This gives macOS TCC a stable designated requirement so you don't need to re-grant Accessibility after every reinstall. If no certificate is present, it falls back to ad-hoc signing (`-`), which changes `cdhash` on each build and requires re-granting.
 
 ## How It Works
 
