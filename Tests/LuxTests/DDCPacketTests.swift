@@ -45,6 +45,21 @@ struct DDCPacketTests {
         #expect(DDCPacket.parseVCPReply([0x6E, 0x88, 0x02], expectedCode: 0x10) == nil)
     }
 
+    @Test("Stack-buffer packet builders and raw-buffer reply parsing match array APIs")
+    func bufferBasedAPIs() {
+        let getPacket = DDCPacket.withGetVCPPacket(code: DDCPacket.vcpBrightness) { Array($0) }
+        #expect(getPacket == DDCPacket.makeGetVCP(code: DDCPacket.vcpBrightness))
+
+        let setPacket = DDCPacket.withSetVCPPacket(code: DDCPacket.vcpBrightness, value: 300) { Array($0) }
+        #expect(setPacket == DDCPacket.makeSetVCP(code: DDCPacket.vcpBrightness, value: 300))
+
+        let rawReply: [UInt8] = [0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x14, 0xD4]
+        let parsed = rawReply.withUnsafeBytes {
+            DDCPacket.parseVCPReply($0, expectedCode: DDCPacket.vcpBrightness)
+        }
+        #expect(parsed == DDCPacket.VCPReading(current: 20, max: 100))
+    }
+
     @Test("Extracts Apple Silicon display pipeline tag from IORegistry paths")
     func extractDisplayTag() {
         let fbLocation = "IOService:/AppleARMPE/arm-io/AppleT602xIO/dispext1@14000000/IOMobileFramebufferShim"

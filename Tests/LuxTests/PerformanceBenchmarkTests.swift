@@ -1,0 +1,60 @@
+import Foundation
+import Testing
+@testable import LuxCore
+
+/// Lightweight regression guards for the pure hot paths called during key presses and refresh.
+@Suite("PerformanceBenchmarks")
+struct PerformanceBenchmarkTests {
+    @Test("DDC packet hot path stays within budget")
+    func ddcPacketHotPath() {
+        let iterations = 5_000
+        let clock = ContinuousClock()
+        var checksumSink: UInt8 = 0
+
+        let elapsed = clock.measure {
+            for i in 0..<iterations {
+                DDCPacket.withSetVCPPacket(code: DDCPacket.vcpBrightness, value: UInt16(i % 101)) { buf in
+                    checksumSink ^= buf[5]
+                }
+                DDCPacket.withGetVCPPacket(code: DDCPacket.vcpBrightness) { buf in
+                    checksumSink ^= buf[3]
+                }
+            }
+        }
+        _ = checksumSink
+        #expect(elapsed < .seconds(2))
+    }
+
+    @Test("HiDPI policy evaluation stays within budget")
+    func hiDPIPolicyHotPath() {
+        let modes: [DisplayModeDescriptor] = [
+            DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60),
+            DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60, isNative: true),
+            DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60, isNative: true)
+        ]
+        let clock = ContinuousClock()
+        let iterations = 2_000
+
+        let elapsed = clock.measure {
+            for _ in 0..<iterations {
+                _ = HiDPIPolicy.generateVirtualHiDPIPresets(
+                    nativeWidth: 2560,
+                    nativeHeight: 1440,
+                    refreshRate: 60
+                )
+                _ = HiDPIPolicy.evaluateCapability(
+                    isBuiltin: false,
+                    isExternallyMirrored: false,
+                    rotationDegrees: 0,
+                    nativeWidth: 3840,
+                    nativeHeight: 2160,
+                    preferredRefreshRate: 60,
+                    modes: modes,
+                    virtualDisplayAPIAvailable: true
+                )
+            }
+        }
+        #expect(elapsed < .seconds(2))
+    }
+}
