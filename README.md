@@ -14,7 +14,7 @@
 
 ## Why Lux?
 
-macOS doesn't natively support controlling hardware backlight brightness on third-party external monitors (such as Dell UltraSharp displays) using the built-in brightness keys. Lux solves this in a ~500 KB native Swift/AppKit menu bar app with zero third-party dependencies, no Electron, and no background bloat.
+macOS doesn't natively support controlling hardware backlight brightness on third-party external monitors (such as Dell UltraSharp displays) using the built-in brightness keys. Lux solves this in a ~1 MB native Swift/AppKit menu bar binary with zero third-party dependencies, no Electron, and no background bloat.
 
 ## Features
 
