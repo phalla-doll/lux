@@ -8,6 +8,10 @@ ICON_BUILD := $(BUILD_DIR)/icon
 ICNS := $(ICON_BUILD)/AppIcon.icns
 ASSETS_CAR := $(ICON_BUILD)/Assets.car
 SDK_VERSION := $(shell xcrun --show-sdk-version)
+# Optional override: `make install SIGN_IDENTITY="Developer ID Application: ..."`
+# When unset, auto-selects a valid local signing identity so macOS TCC (Accessibility)
+# preserves permissions across rebuilds instead of resetting on ad-hoc cdhash changes.
+SIGN_IDENTITY ?=
 
 .PHONY: all build install run check test clean
 
@@ -33,14 +37,35 @@ $(ICNS) $(ASSETS_CAR): $(ICON_SRC)/icon.json $(wildcard $(ICON_SRC)/Assets/*)
 		--minimum-deployment-target 14.0 \
 		--platform macosx
 
-$(APP_BUNDLE): $(BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist
+$(APP_BUNDLE): $(BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist Makefile
 	@rm -rf $(APP_BUNDLE)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	cp $(BIN_PATH) $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
 	cp Info.plist $(APP_BUNDLE)/Contents/Info.plist
 	cp $(ICNS) $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
 	cp $(ASSETS_CAR) $(APP_BUNDLE)/Contents/Resources/Assets.car
-	codesign --force --deep --sign - --identifier $(BUNDLE_ID) $(APP_BUNDLE)
+	@IDENTITY="$(SIGN_IDENTITY)"; \
+	if [ -z "$$IDENTITY" ]; then \
+		IDENTITY=$$(security find-identity -v -p codesigning 2>/dev/null | awk ' \
+			/^[[:space:]]*[0-9]+\)/ { \
+				h = $$2; \
+				if (!devid && /"Developer ID Application:/) devid = h; \
+				else if (!appledev && /"Apple Development:/) appledev = h; \
+				else if (!other) other = h; \
+			} \
+			END { \
+				if (devid) print devid; \
+				else if (appledev) print appledev; \
+				else if (other) print other; \
+				else print "-"; \
+			}'); \
+	fi; \
+	if [ "$$IDENTITY" = "-" ]; then \
+		echo "Warning: No code-signing identity found; using ad-hoc signing (Accessibility permission will reset on rebuild)."; \
+	else \
+		echo "Signing $(APP_BUNDLE) with identity $$IDENTITY"; \
+	fi; \
+	codesign --force --deep --sign "$$IDENTITY" --identifier $(BUNDLE_ID) $(APP_BUNDLE)
 	@echo "Built $(APP_BUNDLE)"
 
 install: build
