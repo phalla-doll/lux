@@ -9,9 +9,12 @@ struct PopoverView: View {
     let onQuit: () -> Void
 
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+    @State private var refreshRotation: Double = 0
+    @State private var isRefreshHovered: Bool = false
+    @State private var isQuitHovered: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             header
 
             if !keyTap.hasAccessibilityPermission {
@@ -23,9 +26,9 @@ struct PopoverView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 14)
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: 8) {
                     ForEach(displayManager.displays) { display in
                         DisplayRow(
                             display: display,
@@ -47,11 +50,19 @@ struct PopoverView: View {
             }
 
             Divider()
+                .opacity(0.7)
 
-            controlsFooter
+            settingsSection
+
+            Divider()
+                .opacity(0.7)
+
+            footerRow
         }
-        .padding(14)
-        .frame(width: 296)
+        .padding(.horizontal, 14)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .frame(width: 328)
         .onAppear {
             displayManager.refreshAllBrightness()
             displayManager.refreshHiDPIStates()
@@ -62,23 +73,40 @@ struct PopoverView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             Image(systemName: "sun.max.fill")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.primary)
+                .frame(width: 16, alignment: .center)
+
             Text("Lux")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+
             Spacer()
+
             Button {
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    refreshRotation += 360
+                }
                 displayManager.refreshDisplays()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .rotationEffect(.degrees(refreshRotation))
+                    .foregroundStyle(isRefreshHovered ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(isRefreshHovered ? 0.10 : 0))
+                    )
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .onHover { isRefreshHovered = $0 }
             .help("Refresh displays")
         }
+        .padding(.horizontal, 2)
     }
 
     private var accessibilityBanner: some View {
@@ -86,6 +114,8 @@ struct PopoverView: View {
             Image(systemName: "keyboard")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.orange)
+                .frame(width: 16, alignment: .center)
+
             VStack(alignment: .leading, spacing: 2) {
                 Text("Enable brightness keys")
                     .font(.system(size: 11.5, weight: .semibold))
@@ -93,27 +123,36 @@ struct PopoverView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
-            Spacer()
+
+            Spacer(minLength: 6)
+
             Button("Grant") {
                 keyTap.requestAccessibilityPermission()
             }
             .controlSize(.small)
             .buttonStyle(.borderedProminent)
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.orange.opacity(0.12))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
         )
     }
 
-    private var controlsFooter: some View {
-        VStack(spacing: 10) {
+    private var settingsSection: some View {
+        VStack(spacing: 9) {
             HStack {
                 Text("Active monitor")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary.opacity(0.9))
+
                 Spacer()
+
                 Picker("", selection: $displayManager.activeMode) {
                     ForEach(ActiveMonitorMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -122,51 +161,77 @@ struct PopoverView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(width: 130)
+                .frame(width: 136)
             }
+            .frame(minHeight: 22)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("Auto-brightness")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary.opacity(0.9))
+
                     Spacer()
+
                     Toggle("", isOn: $displayManager.syncExternalAutoBrightness)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                 }
+                .frame(minHeight: 22)
                 .help("Dims external monitors in software using the built-in Retina sensor without changing monitor hardware settings — so unplugging or switching to another input stays normal.")
 
                 if let hint = autoBrightnessStatusHint {
                     Text(hint)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             HStack {
-                Toggle("Launch at login", isOn: Binding(
+                Text("Launch at login")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary.opacity(0.9))
+
+                Spacer()
+
+                Toggle("", isOn: Binding(
                     get: { launchAtLogin },
                     set: { enabled in
                         toggleLaunchAtLogin(enabled)
                     }
                 ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Button("Quit") {
-                    onQuit()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
             }
+            .frame(minHeight: 22)
         }
+        .padding(.horizontal, 2)
+    }
+
+    private var footerRow: some View {
+        Button {
+            onQuit()
+        } label: {
+            HStack {
+                Text("Quit Lux")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(isQuitHovered ? .primary : .secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(isQuitHovered ? 0.08 : 0))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isQuitHovered = $0 }
+        .padding(.horizontal, -6)
     }
 
     private var autoBrightnessStatusHint: String? {
@@ -205,6 +270,17 @@ private struct DisplayRow: View {
     let onToggleHiDPI: () -> Void
     let onSelectHiDPIResolution: (HiDPIResolutionOption) -> Void
 
+    private var brightnessIconName: String {
+        switch display.percentage {
+        case 0:
+            return "sun.min"
+        case 1...50:
+            return "sun.max"
+        default:
+            return "sun.max.fill"
+        }
+    }
+
     private var autoSyncTooltip: String {
         if let offset = syncOffsetPercent, offset != 0 {
             let sign = offset > 0 ? "+" : ""
@@ -231,41 +307,52 @@ private struct DisplayRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isActive ? .primary : .secondary)
+                    .frame(width: 16, alignment: .center)
 
                 Text(display.name)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 if isActive {
-                    Text("Active")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.16)))
-                        .foregroundStyle(Color.accentColor)
+                    HStack(spacing: 3.5) {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 5, height: 5)
+                        Text("Active")
+                    }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.9))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.20)))
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.5))
+                    .fixedSize()
                 }
 
                 if isAutoSynced {
                     Text("Auto")
                         .font(.system(size: 9.5, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .fixedSize()
                         .help(autoSyncTooltip)
                 } else if display.isSoftwareControlled {
                     Text("Software")
                         .font(.system(size: 9.5, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .fixedSize()
                         .help("Monitor didn't respond to hardware DDC/CI — using smooth ColorSync gamma dimming.")
                 }
 
@@ -277,13 +364,15 @@ private struct DisplayRow: View {
                     .font(.system(size: 11.5, weight: .medium, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 32, alignment: .trailing)
+                    .fixedSize()
             }
 
-            HStack(spacing: 10) {
-                Image(systemName: display.percentage == 0 ? "sun.min" : "sun.max.fill")
-                    .font(.system(size: 13, weight: .medium))
+            HStack(spacing: 8) {
+                Image(systemName: brightnessIconName)
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 16)
+                    .frame(width: 16, alignment: .center)
 
                 Slider(
                     value: Binding(
@@ -295,6 +384,16 @@ private struct DisplayRow: View {
                 .tint(.primary)
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(isActive ? 0.065 : 0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(isActive ? 0.11 : 0.055), lineWidth: 0.5)
+        )
     }
 
     @ViewBuilder
