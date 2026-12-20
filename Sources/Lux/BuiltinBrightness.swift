@@ -24,8 +24,13 @@ enum PrivateDisplayBridge {
     ) -> Int32
     private typealias CDInfoDictFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
 
+    nonisolated(unsafe) private static let displayServicesHandle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
+        RTLD_LAZY
+    )
+
     private static func loadDisplayServicesSymbol<T>(_ name: String, as type: T.Type) -> T? {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+        guard let handle = displayServicesHandle,
               let sym = dlsym(handle, name) else {
             return nil
         }
@@ -58,6 +63,22 @@ enum PrivateDisplayBridge {
     struct BrightnessObserverToken: Sendable {
         let displayID: CGDirectDisplayID
         let id: UInt
+    }
+
+    struct DisplayInfo: Sendable {
+        let location: String?
+        let productName: String?
+    }
+
+    /// Fetches the CoreDisplay info dictionary once and extracts the fields Lux needs.
+    static func displayInfo(for displayID: CGDirectDisplayID) -> DisplayInfo {
+        guard let dict = cdInfo?(displayID)?.takeRetainedValue() as? [String: Any] else {
+            return DisplayInfo(location: nil, productName: nil)
+        }
+        let location = dict["IODisplayLocation"] as? String
+        let names = dict["DisplayProductName"] as? [String: String]
+        let productName = names?["en_US"] ?? names?.values.first
+        return DisplayInfo(location: location, productName: productName)
     }
 
     static func getBuiltinBrightness(for displayID: CGDirectDisplayID) -> Float? {
@@ -121,18 +142,11 @@ enum PrivateDisplayBridge {
     }
 
     static func ioDisplayLocation(for displayID: CGDirectDisplayID) -> String? {
-        guard let dict = cdInfo?(displayID)?.takeRetainedValue() as? [String: Any] else {
-            return nil
-        }
-        return dict["IODisplayLocation"] as? String
+        displayInfo(for: displayID).location
     }
 
     static func productName(for displayID: CGDirectDisplayID) -> String? {
-        guard let dict = cdInfo?(displayID)?.takeRetainedValue() as? [String: Any],
-              let names = dict["DisplayProductName"] as? [String: String] else {
-            return nil
-        }
-        return names["en_US"] ?? names.values.first
+        displayInfo(for: displayID).productName
     }
 }
 

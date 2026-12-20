@@ -192,51 +192,73 @@ enum VirtualDisplayBridge {
 
     // MARK: - Objective-C Runtime Helpers
 
+    private struct ImpCacheKey: Hashable {
+        let classID: ObjectIdentifier
+        let selector: Selector
+    }
+
+    nonisolated(unsafe) private static var impCache: [ImpCacheKey: IMP] = [:]
+    private static let impCacheLock = NSLock()
+
+    private static func cachedIMP(for cls: AnyClass, selector: Selector) -> IMP? {
+        let key = ImpCacheKey(classID: ObjectIdentifier(cls), selector: selector)
+        impCacheLock.lock()
+        if let cached = impCache[key] {
+            impCacheLock.unlock()
+            return cached
+        }
+        impCacheLock.unlock()
+
+        guard let method = class_getInstanceMethod(cls, selector) else { return nil }
+        let imp = method_getImplementation(method)
+        impCacheLock.lock()
+        impCache[key] = imp
+        impCacheLock.unlock()
+        return imp
+    }
+
     private static func allocRaw(_ cls: AnyClass) -> UnsafeMutableRawPointer? {
         guard let metaCls: AnyClass = object_getClass(cls),
-              let method = class_getInstanceMethod(metaCls, selAlloc) else {
+              let imp = cachedIMP(for: metaCls, selector: selAlloc) else {
             return nil
         }
-        let fn = unsafeBitCast(method_getImplementation(method), to: AllocFn.self)
+        let fn = unsafeBitCast(imp, to: AllocFn.self)
         return fn(cls, selAlloc)
     }
 
     private static func allocInit(_ cls: AnyClass) -> AnyObject? {
         guard let raw = allocRaw(cls),
-              let method = class_getInstanceMethod(cls, selInit) else {
+              let imp = cachedIMP(for: cls, selector: selInit) else {
             return nil
         }
-        let fn = unsafeBitCast(method_getImplementation(method), to: InitFn.self)
+        let fn = unsafeBitCast(imp, to: InitFn.self)
         guard let initialized = fn(raw, selInit) else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(initialized).takeRetainedValue()
     }
 
     private static func allocInitWithObject(_ cls: AnyClass, selector: Selector, argument: AnyObject) -> AnyObject? {
         guard let raw = allocRaw(cls),
-              let method = class_getInstanceMethod(cls, selector) else {
+              let imp = cachedIMP(for: cls, selector: selector) else {
             return nil
         }
-        let fn = unsafeBitCast(method_getImplementation(method), to: InitWithObjectFn.self)
+        let fn = unsafeBitCast(imp, to: InitWithObjectFn.self)
         guard let initialized = fn(raw, selector, argument) else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(initialized).takeRetainedValue()
     }
 
     private static func allocInitMode(_ cls: AnyClass, width: UInt32, height: UInt32, refreshRate: Double) -> AnyObject? {
         guard let raw = allocRaw(cls),
-              let method = class_getInstanceMethod(cls, selInitMode) else {
+              let imp = cachedIMP(for: cls, selector: selInitMode) else {
             return nil
         }
-        let fn = unsafeBitCast(method_getImplementation(method), to: InitModeFn.self)
+        let fn = unsafeBitCast(imp, to: InitModeFn.self)
         guard let initialized = fn(raw, selInitMode, width, height, refreshRate) else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(initialized).takeRetainedValue()
     }
 
     private static func methodIMP(for object: AnyObject, selector: Selector) -> IMP? {
-        guard let cls: AnyClass = object_getClass(object),
-              let method = class_getInstanceMethod(cls, selector) else {
-            return nil
-        }
-        return method_getImplementation(method)
+        guard let cls: AnyClass = object_getClass(object) else { return nil }
+        return cachedIMP(for: cls, selector: selector)
     }
 
     private static func callSetObject(_ object: AnyObject, _ selector: Selector, _ value: AnyObject) {

@@ -44,7 +44,13 @@ final class DDCService: @unchecked Sendable {
     }
 
     /// Discovers all external `DCPAVServiceProxy` instances and maps them to `CGDirectDisplayID`s.
-    static func discoverExternalServices(for displayIDs: [CGDirectDisplayID]) -> [CGDirectDisplayID: DDCService] {
+    /// When `existing` is supplied, services with matching registry paths are reused to preserve
+    /// their coalescing queues and avoid churning `IOAVService` handles on manual refreshes.
+    static func discoverExternalServices(
+        for displayIDs: [CGDirectDisplayID],
+        reusing existing: [CGDirectDisplayID: DDCService] = [:],
+        displayLocations: [CGDirectDisplayID: String]? = nil
+    ) -> [CGDirectDisplayID: DDCService] {
         guard let symbols else { return [:] }
 
         var iterator: io_iterator_t = 0
@@ -56,6 +62,10 @@ final class DDCService: @unchecked Sendable {
         guard kr == KERN_SUCCESS else { return [:] }
         defer { IOObjectRelease(iterator) }
 
+        var existingByPath: [String: DDCService] = [:]
+        for service in existing.values {
+            existingByPath[service.registryPath] = service
+        }
         var candidates: [(service: DDCService, dispTag: String?)] = []
 
         while case let ioService = IOIteratorNext(iterator), ioService != IO_OBJECT_NULL {
@@ -78,11 +88,16 @@ final class DDCService: @unchecked Sendable {
                 buf.baseAddress.map { String(cString: $0) } ?? ""
             }
 
+            let tag = DDCPacket.extractDisplayTag(from: path)
+            if let reused = existingByPath[path] {
+                candidates.append((reused, tag))
+                continue
+            }
+
             guard let av = symbols.create(kCFAllocatorDefault, ioService)?.takeRetainedValue() else {
                 continue
             }
 
-            let tag = DDCPacket.extractDisplayTag(from: path)
             candidates.append((DDCService(avService: av, registryPath: path), tag))
         }
 
@@ -92,7 +107,13 @@ final class DDCService: @unchecked Sendable {
 
         // Pass 1: Exact match via IODisplayLocation controller tag (e.g. "dispext1")
         for displayID in externalDisplays {
-            guard let ioLocation = PrivateDisplayBridge.ioDisplayLocation(for: displayID),
+            let ioLocation: String?
+            if let displayLocations {
+                ioLocation = displayLocations[displayID]
+            } else {
+                ioLocation = PrivateDisplayBridge.ioDisplayLocation(for: displayID)
+            }
+            guard let ioLocation,
                   let displayTag = DDCPacket.extractDisplayTag(from: ioLocation) else {
                 continue
             }
@@ -135,32 +156,46 @@ final class DDCService: @unchecked Sendable {
         lock.unlock()
 
         guard shouldStart else { return }
+        scheduleDrain(after: 0)
+    }
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            while true {
-                self.lock.lock()
-                let next = self.pendingValue
-                let failureHandler = self.pendingFailureHandler
-                self.pendingValue = nil
-                if next == nil {
-                    self.pendingFailureHandler = nil
-                    self.isDraining = false
-                    self.lock.unlock()
-                    return
-                }
-                self.lock.unlock()
-
-                if let target = next {
-                    let ok = self.writeVCP(DDCPacket.vcpBrightness, value: target)
-                    if !ok {
-                        failureHandler?()
-                    }
-                    // Pace consecutive I2C writes so the monitor's MCU never drops packets
-                    usleep(28_000)
-                }
-            }
+    private func scheduleDrain(after delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.drainOneWrite()
         }
+    }
+
+    private func drainOneWrite() {
+        lock.lock()
+        guard let target = pendingValue else {
+            pendingFailureHandler = nil
+            isDraining = false
+            lock.unlock()
+            return
+        }
+        let failureHandler = pendingFailureHandler
+        pendingValue = nil
+        lock.unlock()
+
+        let ok = writeVCP(DDCPacket.vcpBrightness, value: target)
+        if !ok {
+            failureHandler?()
+        }
+
+        lock.lock()
+        let hasMore = pendingValue != nil
+        if !hasMore {
+            pendingFailureHandler = nil
+            isDraining = false
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        // Pace consecutive I2C writes so the monitor's MCU never drops packets.
+        // Scheduling via asyncAfter leaves the serial queue idle between writes so
+        // coalesced reads can interleave instead of starving behind a busy drain loop.
+        scheduleDrain(after: 0.028)
     }
 
     /// Synchronous VCP write (useful for diagnostics).
@@ -177,49 +212,56 @@ final class DDCService: @unchecked Sendable {
     private func readVCP(_ code: UInt8) -> DDCPacket.VCPReading? {
         guard let symbols = Self.symbols else { return nil }
 
-        var send = DDCPacket.makeGetVCP(code: code)
-        var recv = [UInt8](repeating: 0, count: 12)
+        let interval = LuxSignpost.signposter.beginInterval("DDCRead")
+        defer { LuxSignpost.signposter.endInterval("DDCRead", interval) }
 
-        for attempt in 0..<3 {
-            let wr = send.withUnsafeMutableBytes { buf in
-                symbols.write(
-                    avService,
-                    DDCPacket.chipAddress,
-                    UInt32(DDCPacket.hostAddressByte),
-                    buf.baseAddress!,
-                    UInt32(buf.count)
-                )
-            }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 11) { recv in
+            recv.baseAddress!.initialize(repeating: 0, count: recv.count)
 
-            if wr == kIOReturnSuccess {
-                usleep(45_000)
-                let rd = recv.withUnsafeMutableBytes { buf in
-                    symbols.read(avService, DDCPacket.chipAddress, 0x00, buf.baseAddress!, 11)
+            for attempt in 0..<3 {
+                let wr = DDCPacket.withGetVCPPacket(code: code) { buf in
+                    symbols.write(
+                        avService,
+                        DDCPacket.chipAddress,
+                        UInt32(DDCPacket.hostAddressByte),
+                        UnsafeMutableRawPointer(mutating: buf.baseAddress!),
+                        UInt32(buf.count)
+                    )
                 }
-                if rd == kIOReturnSuccess, let reading = DDCPacket.parseVCPReply(recv, expectedCode: code) {
-                    return reading
+
+                if wr == kIOReturnSuccess {
+                    usleep(45_000)
+                    let rd = symbols.read(avService, DDCPacket.chipAddress, 0x00, recv.baseAddress!, 11)
+                    if rd == kIOReturnSuccess,
+                       let reading = DDCPacket.parseVCPReply(
+                           UnsafeRawBufferPointer(recv),
+                           expectedCode: code
+                       ) {
+                        return reading
+                    }
+                }
+
+                if attempt < 2 {
+                    usleep(wr == kIOReturnSuccess ? 40_000 : 20_000)
                 }
             }
-
-            if attempt < 2 {
-                usleep(wr == kIOReturnSuccess ? 40_000 : 20_000)
-            }
+            return nil
         }
-        return nil
     }
 
     private func writeVCP(_ code: UInt8, value: UInt16) -> Bool {
         guard let symbols = Self.symbols else { return false }
 
-        var send = DDCPacket.makeSetVCP(code: code, value: value)
+        let interval = LuxSignpost.signposter.beginInterval("DDCWrite")
+        defer { LuxSignpost.signposter.endInterval("DDCWrite", interval) }
 
         for attempt in 0..<2 {
-            let wr = send.withUnsafeMutableBytes { buf in
+            let wr = DDCPacket.withSetVCPPacket(code: code, value: value) { buf in
                 symbols.write(
                     avService,
                     DDCPacket.chipAddress,
                     UInt32(DDCPacket.hostAddressByte),
-                    buf.baseAddress!,
+                    UnsafeMutableRawPointer(mutating: buf.baseAddress!),
                     UInt32(buf.count)
                 )
             }
