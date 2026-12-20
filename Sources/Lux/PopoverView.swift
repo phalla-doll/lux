@@ -1,3 +1,4 @@
+import AppKit
 import LuxCore
 import ServiceManagement
 import SwiftUI
@@ -300,71 +301,191 @@ private struct DisplayRow: View {
     private var hiDPIControl: some View {
         switch display.hiDPI.capability {
         case .native(let options), .virtualFallback(let options):
-            let isVirtual = display.hiDPI.capability.isVirtualFallback
-            Menu {
-                Button(display.hiDPI.isEnabled ? "Disable HiDPI" : "Enable HiDPI") {
-                    onToggleHiDPI()
-                }
+            HiDPIMenuPill(
+                state: display.hiDPI,
+                options: options,
+                isVirtual: display.hiDPI.capability.isVirtualFallback,
+                tooltip: hiDPITooltip,
+                onToggle: onToggleHiDPI,
+                onSelect: onSelectHiDPIResolution
+            )
 
-                Text(isVirtual ? "Virtual Mirror · disables HDCP/DRM" : "Native HiDPI · \(display.hiDPI.activeResolutionLabel)")
-                    .font(.caption)
-
-                Divider()
-
-                Section("Scaled HiDPI Resolutions") {
-                    ForEach(options) { option in
-                        let isSelected = display.hiDPI.isEnabled
-                            && display.hiDPI.activeWidth == option.width
-                            && display.hiDPI.activeHeight == option.height
-                        Button {
-                            onSelectHiDPIResolution(option)
-                        } label: {
-                            if isSelected {
-                                Label(option.label, systemImage: "checkmark")
-                            } else {
-                                Text(option.label)
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 2) {
-                    Text("HiDPI")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 7, weight: .semibold))
-                }
-                .font(.system(size: 9.5, weight: display.hiDPI.isEnabled ? .semibold : .medium))
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background(
-                    Capsule().fill(
-                        display.hiDPI.isEnabled
-                            ? Color.accentColor.opacity(0.16)
-                            : Color.secondary.opacity(0.14)
-                    )
-                )
-                .foregroundStyle(display.hiDPI.isEnabled ? Color.accentColor : .secondary)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(hiDPITooltip)
+        case .unsupported(.builtinDisplay):
+            // Built-in Retina displays are always natively scaled by macOS; omit redundant disabled badge.
+            EmptyView()
 
         case .unsupported:
-            // Keep disabled indicator wrapped in a non-disabled container so tooltips always show on hover.
+            // Keep disabled external-display indicator wrapped in a non-disabled container so tooltips show on hover.
             Group {
-                Button {} label: {
-                    Text("HiDPI")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.secondary.opacity(0.08)))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .disabled(true)
+                Text("HiDPI")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.05)))
+                    .fixedSize()
             }
             .help(hiDPITooltip)
         }
+    }
+}
+
+/// Custom pill button that presents a native AppKit `NSMenu` directly below the capsule.
+/// Avoids SwiftUI `Menu` stripping custom pill typography/backgrounds and misplacing the chevron on macOS.
+private struct HiDPIMenuPill: View {
+    let state: HiDPIState
+    let options: [HiDPIResolutionOption]
+    let isVirtual: Bool
+    let tooltip: String
+    let onToggle: () -> Void
+    let onSelect: (HiDPIResolutionOption) -> Void
+
+    @State private var isHovered = false
+    @State private var anchorView: NSView?
+    @State private var menuCoordinator = HiDPIMenuCoordinator()
+
+    var body: some View {
+        Button {
+            presentMenu()
+        } label: {
+            HStack(spacing: 3) {
+                Text("HiDPI")
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .opacity(0.8)
+            }
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(backgroundColor))
+            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { isHovered = $0 }
+        .background(AnchorViewRepresentable(viewRef: $anchorView))
+        .help(tooltip)
+    }
+
+    private var foregroundColor: Color {
+        if state.isEnabled {
+            return .primary.opacity(0.95)
+        }
+        return isHovered ? .primary : .secondary
+    }
+
+    private var backgroundColor: Color {
+        if state.isEnabled {
+            return Color.accentColor.opacity(isHovered ? 0.28 : 0.20)
+        }
+        return Color.primary.opacity(isHovered ? 0.14 : 0.08)
+    }
+
+    private var borderColor: Color {
+        if state.isEnabled {
+            return Color.accentColor.opacity(0.35)
+        }
+        return Color.primary.opacity(isHovered ? 0.16 : 0.08)
+    }
+
+    private func presentMenu() {
+        guard let anchorView else { return }
+        menuCoordinator.present(
+            from: anchorView,
+            state: state,
+            options: options,
+            isVirtual: isVirtual,
+            onToggle: onToggle,
+            onSelect: onSelect
+        )
+    }
+}
+
+private struct AnchorViewRepresentable: NSViewRepresentable {
+    @Binding var viewRef: NSView?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            viewRef = view
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if viewRef !== nsView {
+            DispatchQueue.main.async {
+                viewRef = nsView
+            }
+        }
+    }
+}
+
+@MainActor
+private final class HiDPIMenuCoordinator: NSObject {
+    private var actions: [Int: () -> Void] = [:]
+
+    func present(
+        from view: NSView,
+        state: HiDPIState,
+        options: [HiDPIResolutionOption],
+        isVirtual: Bool,
+        onToggle: @escaping () -> Void,
+        onSelect: @escaping (HiDPIResolutionOption) -> Void
+    ) {
+        actions.removeAll()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        var nextTag = 1
+
+        let toggleItem = NSMenuItem(
+            title: state.isEnabled ? "Disable HiDPI" : "Enable HiDPI",
+            action: #selector(handleMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        toggleItem.tag = nextTag
+        actions[nextTag] = onToggle
+        nextTag += 1
+        menu.addItem(toggleItem)
+
+        let infoItem = NSMenuItem(
+            title: isVirtual
+                ? "Virtual Mirror · disables HDCP/DRM"
+                : "Native HiDPI · \(state.activeResolutionLabel)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        infoItem.isEnabled = false
+        menu.addItem(infoItem)
+
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Scaled HiDPI Resolutions"))
+
+        for option in options {
+            let isSelected = state.isEnabled
+                && state.activeWidth == option.width
+                && state.activeHeight == option.height
+            let item = NSMenuItem(
+                title: option.label,
+                action: #selector(handleMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.state = isSelected ? .on : .off
+            item.tag = nextTag
+            actions[nextTag] = { onSelect(option) }
+            nextTag += 1
+            menu.addItem(item)
+        }
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: view)
+    }
+
+    @objc private func handleMenuItem(_ sender: NSMenuItem) {
+        actions[sender.tag]?()
     }
 }
