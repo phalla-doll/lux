@@ -6,13 +6,15 @@ import SwiftUI
 final class BrightnessHUDController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<BrightnessHUDView>?
-    private var hideWorkItem: DispatchWorkItem?
+    private var hideTimer: Timer?
     private let state = HUDState()
 
     func show(displayName: String, normalizedValue: Double, percentage: Int, on screen: NSScreen?) {
-        state.displayName = displayName
-        state.normalizedValue = max(0, min(1, normalizedValue))
-        state.percentage = percentage
+        state.content = HUDState.Content(
+            displayName: displayName,
+            normalizedValue: max(0, min(1, normalizedValue)),
+            percentage: percentage
+        )
 
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
         let panel = ensurePanel()
@@ -25,31 +27,46 @@ final class BrightnessHUDController {
             panel.setFrame(NSRect(x: x, y: y, width: hudSize.width, height: hudSize.height), display: true)
         }
 
-        hideWorkItem?.cancel()
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.08
-            panel.animator().alphaValue = 1
-        }
-        panel.orderFrontRegardless()
-
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, let panel = self.panel else { return }
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.32
-                    panel.animator().alphaValue = 0
-                }, completionHandler: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        if let p = self?.panel, p.alphaValue <= 0.01 {
-                            p.orderOut(nil)
-                        }
-                    }
-                })
+        if panel.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.08
+                panel.animator().alphaValue = 1
             }
         }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: work)
+        panel.orderFrontRegardless()
+        scheduleHide()
+    }
+
+    private func scheduleHide() {
+        if let hideTimer {
+            hideTimer.fireDate = Date(timeIntervalSinceNow: 1.15)
+            return
+        }
+        let timer = Timer(timeInterval: 1.15, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.hideTimer = nil
+                self?.beginHide()
+            }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        hideTimer = timer
+    }
+
+    private func beginHide() {
+        guard let panel else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.32
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let p = self?.panel, p.alphaValue <= 0.01 {
+                        p.orderOut(nil)
+                    }
+                }
+            }
+        })
     }
 
     private func ensurePanel() -> NSPanel {
@@ -102,9 +119,13 @@ final class BrightnessHUDController {
 
 @MainActor
 private final class HUDState: ObservableObject {
-    @Published var displayName: String = ""
-    @Published var normalizedValue: Double = 0.5
-    @Published var percentage: Int = 50
+    struct Content: Equatable {
+        var displayName: String = ""
+        var normalizedValue: Double = 0.5
+        var percentage: Int = 50
+    }
+
+    @Published var content = Content()
 }
 
 private struct BrightnessHUDView: View {
@@ -114,11 +135,11 @@ private struct BrightnessHUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
-                Image(systemName: state.percentage == 0 ? "sun.min" : "sun.max.fill")
+                Image(systemName: state.content.percentage == 0 ? "sun.min" : "sun.max.fill")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
 
-                Text(state.displayName)
+                Text(state.content.displayName)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -126,7 +147,7 @@ private struct BrightnessHUDView: View {
 
                 Spacer(minLength: 4)
 
-                Text("\(state.percentage)%")
+                Text("\(state.content.percentage)%")
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
@@ -156,7 +177,7 @@ private struct BrightnessHUDView: View {
     }
 
     private func segmentFill(for index: Int) -> Double {
-        let scaled = state.normalizedValue * Double(segments)
+        let scaled = state.content.normalizedValue * Double(segments)
         return max(0, min(1, scaled - Double(index)))
     }
 }

@@ -82,7 +82,7 @@ final class BrightnessKeyTap: ObservableObject {
         ) { [weak self] _ in
             // System notification can fire slightly before AXIsProcessTrusted() reflects the update.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.refreshPermissionAndStart()
                 }
             }
@@ -95,7 +95,7 @@ final class BrightnessKeyTap: ObservableObject {
         guard permissionTimer == nil else { return }
 
         let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.refreshPermissionAndStart()
                 if let deadline = self.permissionPollDeadline, Date() >= deadline {

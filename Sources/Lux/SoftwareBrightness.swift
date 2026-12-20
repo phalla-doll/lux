@@ -19,10 +19,26 @@ final class SoftwareBrightnessController {
     private var activeLevels: [CGDirectDisplayID: Double] = [:]
     private var lastAppliedScales: [CGDirectDisplayID: CGGammaValue] = [:]
 
-    // Reusable per-frame scratch buffers to avoid allocations during continuous slider drags
-    private var scratchR: [CGGammaValue] = []
-    private var scratchG: [CGGammaValue] = []
-    private var scratchB: [CGGammaValue] = []
+    private final class GammaScratch {
+        var red: [CGGammaValue]
+        var green: [CGGammaValue]
+        var blue: [CGGammaValue]
+
+        init(count: Int) {
+            red = [CGGammaValue](repeating: 0, count: count)
+            green = [CGGammaValue](repeating: 0, count: count)
+            blue = [CGGammaValue](repeating: 0, count: count)
+        }
+
+        func reset(count: Int) {
+            red = [CGGammaValue](repeating: 0, count: count)
+            green = [CGGammaValue](repeating: 0, count: count)
+            blue = [CGGammaValue](repeating: 0, count: count)
+        }
+    }
+
+    // Reusable per-display scratch buffers avoid allocations and array copies during slider drags
+    private var scratchByDisplay: [CGDirectDisplayID: GammaScratch] = [:]
 
     /// Applies normalized brightness (`0.0...1.0`) to an external display via its gamma LUT.
     func setBrightness(normalized: Double, for displayID: CGDirectDisplayID, force: Bool = false) {
@@ -41,18 +57,26 @@ final class SoftwareBrightnessController {
             return
         }
 
+        let interval = LuxSignpost.signposter.beginInterval("GammaApply")
+        defer { LuxSignpost.signposter.endInterval("GammaApply", interval) }
+
         let n = Int(baseline.count)
-        if scratchR.count != n {
-            scratchR = [CGGammaValue](repeating: 0, count: n)
-            scratchG = [CGGammaValue](repeating: 0, count: n)
-            scratchB = [CGGammaValue](repeating: 0, count: n)
+        let scratch: GammaScratch
+        if let existing = scratchByDisplay[displayID] {
+            if existing.red.count != n {
+                existing.reset(count: n)
+            }
+            scratch = existing
+        } else {
+            scratch = GammaScratch(count: n)
+            scratchByDisplay[displayID] = scratch
         }
         for i in 0..<n {
-            scratchR[i] = baseline.red[i] * scale
-            scratchG[i] = baseline.green[i] * scale
-            scratchB[i] = baseline.blue[i] * scale
+            scratch.red[i] = baseline.red[i] * scale
+            scratch.green[i] = baseline.green[i] * scale
+            scratch.blue[i] = baseline.blue[i] * scale
         }
-        _ = CGSetDisplayTransferByTable(displayID, baseline.count, scratchR, scratchG, scratchB)
+        _ = CGSetDisplayTransferByTable(displayID, baseline.count, scratch.red, scratch.green, scratch.blue)
     }
 
     /// Re-applies the current software level (useful after wake or display reconfiguration).
@@ -65,6 +89,7 @@ final class SoftwareBrightnessController {
     func restore(displayID: CGDirectDisplayID) {
         activeLevels.removeValue(forKey: displayID)
         lastAppliedScales.removeValue(forKey: displayID)
+        scratchByDisplay.removeValue(forKey: displayID)
         guard let baseline = baselines.removeValue(forKey: displayID) else { return }
         _ = CGSetDisplayTransferByTable(displayID, baseline.count, baseline.red, baseline.green, baseline.blue)
     }
@@ -83,6 +108,7 @@ final class SoftwareBrightnessController {
             baselines.removeValue(forKey: id)
             activeLevels.removeValue(forKey: id)
             lastAppliedScales.removeValue(forKey: id)
+            scratchByDisplay.removeValue(forKey: id)
         }
     }
 

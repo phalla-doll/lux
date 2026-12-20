@@ -14,6 +14,7 @@ struct PopoverView: View {
     @State private var isQuitHovered: Bool = false
 
     var body: some View {
+        let isAutoSyncActive = displayManager.isAutoBrightnessSyncActive
         VStack(alignment: .leading, spacing: 12) {
             header
 
@@ -33,8 +34,8 @@ struct PopoverView: View {
                         DisplayRow(
                             display: display,
                             isActive: display.id == displayManager.activeDisplayID,
-                            isAutoSynced: !display.isBuiltin && displayManager.isAutoBrightnessSyncActive,
-                            syncOffsetPercent: displayManager.syncOffsetPercentage(for: display.id),
+                            isAutoSynced: !display.isBuiltin && isAutoSyncActive,
+                            syncOffsetPercent: displayManager.syncOffsetPercentage(for: display),
                             onChange: { newValue in
                                 displayManager.setBrightness(newValue, for: display.id)
                             },
@@ -64,9 +65,6 @@ struct PopoverView: View {
         .padding(.bottom, 10)
         .frame(width: 328)
         .onAppear {
-            displayManager.refreshAllBrightness()
-            displayManager.refreshHiDPIStates()
-            displayManager.refreshActiveDisplay()
             keyTap.refreshPermissionAndStart()
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
@@ -270,6 +268,30 @@ private struct DisplayRow: View {
     let onToggleHiDPI: () -> Void
     let onSelectHiDPIResolution: (HiDPIResolutionOption) -> Void
 
+    @State private var sliderValue: Double
+    @State private var lastSentBrightness: Int
+    @State private var isDragging = false
+
+    init(
+        display: ManagedDisplay,
+        isActive: Bool,
+        isAutoSynced: Bool,
+        syncOffsetPercent: Int?,
+        onChange: @escaping (Int) -> Void,
+        onToggleHiDPI: @escaping () -> Void,
+        onSelectHiDPIResolution: @escaping (HiDPIResolutionOption) -> Void
+    ) {
+        self.display = display
+        self.isActive = isActive
+        self.isAutoSynced = isAutoSynced
+        self.syncOffsetPercent = syncOffsetPercent
+        self.onChange = onChange
+        self.onToggleHiDPI = onToggleHiDPI
+        self.onSelectHiDPIResolution = onSelectHiDPIResolution
+        _sliderValue = State(initialValue: Double(display.brightness))
+        _lastSentBrightness = State(initialValue: display.brightness)
+    }
+
     private var brightnessIconName: String {
         switch display.percentage {
         case 0:
@@ -371,12 +393,28 @@ private struct DisplayRow: View {
 
                 Slider(
                     value: Binding(
-                        get: { Double(display.brightness) },
-                        set: { onChange(Int(round($0))) }
+                        get: { sliderValue },
+                        set: { newValue in
+                            sliderValue = newValue
+                            let rounded = Int(round(newValue))
+                            if rounded != lastSentBrightness {
+                                lastSentBrightness = rounded
+                                onChange(rounded)
+                            }
+                        }
                     ),
-                    in: 0...Double(max(1, display.maxBrightness))
+                    in: 0...Double(max(1, display.maxBrightness)),
+                    onEditingChanged: { editing in
+                        isDragging = editing
+                    }
                 )
                 .tint(.primary)
+            }
+        }
+        .onChange(of: display.brightness) { _, newBrightness in
+            lastSentBrightness = newBrightness
+            if !isDragging {
+                sliderValue = Double(newBrightness)
             }
         }
         .padding(.horizontal, 10)
