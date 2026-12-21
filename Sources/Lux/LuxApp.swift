@@ -173,3 +173,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 }
+
+/// Delivers termination signals (`SIGTERM`, `SIGINT`, `SIGHUP`) to a handler on the given queue,
+/// where the default disposition would otherwise kill the process immediately and skip
+/// `applicationWillTerminate`. `SIGKILL` is uncatchable by design; Lux-owned virtual displays
+/// are reclaimed by the OS with the process, and session-scoped display configuration reverts
+/// on logout/reboot, so that path self-heals without handling.
+final class TerminationSignalHandler {
+    private static let handledSignals = [SIGTERM, SIGINT, SIGHUP]
+    private var sources: [DispatchSourceSignal] = []
+
+    init(queue: DispatchQueue, onTerminate: @escaping () -> Void) {
+        for sig in Self.handledSignals {
+            // Dispatch signal sources only fire while the signal disposition is SIG_IGN.
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            source.setEventHandler(handler: onTerminate)
+            source.resume()
+            sources.append(source)
+        }
+    }
+
+    func cancel() {
+        for source in sources {
+            source.cancel()
+        }
+        sources.removeAll()
+        for sig in Self.handledSignals {
+            signal(sig, SIG_DFL)
+        }
+    }
+}
