@@ -171,4 +171,25 @@ struct DisplayArrangementPolicyTests {
             externals: [diagonalExternal]
         ) == nil)
     }
+
+    @Test("Zero-size frames from stale or offline display IDs are ignored")
+    func zeroSizeFramesIgnored() {
+        let invalidBuiltin = DisplayArrangementFrame(key: "builtin", x: 0, y: 0, width: 0, height: 0)
+        let invalidExternal = DisplayArrangementFrame(key: "external", x: 0, y: 0, width: 0, height: 0)
+
+        #expect(DisplayArrangementPolicy.targetOrigins(
+            builtin: invalidBuiltin,
+            externals: [Self.external],
+            placement: .right
+        ).isEmpty)
+        #expect(DisplayArrangementPolicy.targetOrigins(
+            builtin: Self.builtin,
+            externals: [invalidExternal],
+            placement: .right
+        ).isEmpty)
+        #expect(DisplayArrangementPolicy.currentPlacement(
+            builtin: invalidBuiltin,
+            externals: [invalidExternal]
+        ) == nil)
+    }
 }

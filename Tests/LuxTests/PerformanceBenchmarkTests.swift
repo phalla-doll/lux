@@ -57,4 +57,34 @@ struct PerformanceBenchmarkTests {
         }
         #expect(elapsed < .seconds(2))
     }
+
+    @Test("Display arrangement geometry stays within budget")
+    func displayArrangementHotPath() {
+        let builtin = DisplayArrangementFrame(key: "builtin", x: 0, y: 0, width: 1800, height: 1169)
+        let externals = [
+            DisplayArrangementFrame(key: "e1", x: 1800, y: 0, width: 1920, height: 1080),
+            DisplayArrangementFrame(key: "e2", x: 3720, y: 0, width: 1440, height: 900)
+        ]
+        let clock = ContinuousClock()
+        let iterations = 10_000
+        var sink = 0
+
+        let elapsed = clock.measure {
+            for _ in 0..<iterations {
+                for placement in DisplayPlacement.allCases {
+                    sink += DisplayArrangementPolicy.targetOrigins(
+                        builtin: builtin,
+                        externals: externals,
+                        placement: placement
+                    ).count
+                }
+                sink += DisplayArrangementPolicy.currentPlacement(
+                    builtin: builtin,
+                    externals: externals
+                )?.rawValue.count ?? 0
+            }
+        }
+        _ = sink
+        #expect(elapsed < .seconds(2))
+    }
 }
