@@ -64,7 +64,8 @@ final class DisplayManager: ObservableObject {
     }
 
     var canArrangeDisplays: Bool {
-        displays.contains { $0.isBuiltin } && displays.contains { !$0.isBuiltin }
+        // Requires the built-in display to be online, active, and awake (false in clamshell).
+        activeBuiltinDisplayID() != nil && hasExternalDisplays
     }
 
     var isBuiltinDisplayAvailableForSync: Bool {
@@ -448,7 +449,7 @@ final class DisplayManager: ObservableObject {
     /// Places the external displays on `placement` side of the built-in display in one click.
     func arrangeDisplays(_ placement: DisplayPlacement) {
         let targets = arrangementTargets()
-        guard targets.contains(where: \.isBuiltin), targets.contains(where: { !$0.isBuiltin }) else {
+        guard activeBuiltinDisplayID() != nil, targets.contains(where: { !$0.isBuiltin }) else {
             return
         }
         let previousSuppress = suppressReconfigUntil

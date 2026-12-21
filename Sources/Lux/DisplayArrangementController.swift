@@ -18,9 +18,17 @@ enum DisplayArrangementController {
     /// built-in display is unavailable, or the transaction failed (e.g. full-screen app active).
     @discardableResult
     static func apply(placement: DisplayPlacement, displays: [Display]) -> Bool {
-        guard let builtin = displays.first(where: \.isBuiltin) else { return false }
+        // In clamshell the built-in display is offline or asleep; never apply built-in-relative
+        // presets without an active anchor display.
+        guard let builtin = displays.first(where: \.isBuiltin),
+              CGDisplayIsActive(builtin.displayID) != 0 else {
+            return false
+        }
         let externals = displays.filter { !$0.isBuiltin }
-        guard !externals.isEmpty else { return false }
+        guard !externals.isEmpty,
+              externals.allSatisfy({ CGDisplayIsActive($0.displayID) != 0 }) else {
+            return false
+        }
 
         // Setting the origin of a display that mirrors another removes it from its mirror set.
         // Lux's Virtual HiDPI master is never a mirror member (only the physical panel mirrors it),
@@ -62,10 +70,17 @@ enum DisplayArrangementController {
     }
 
     /// Classifies the current arrangement of the external displays relative to the built-in display.
+    /// Returns `nil` in clamshell or when any participating display is inactive.
     static func currentPlacement(displays: [Display]) -> DisplayPlacement? {
-        guard let builtin = displays.first(where: \.isBuiltin) else { return nil }
+        guard let builtin = displays.first(where: \.isBuiltin),
+              CGDisplayIsActive(builtin.displayID) != 0 else {
+            return nil
+        }
         let externals = displays.filter { !$0.isBuiltin }
-        guard !externals.isEmpty else { return nil }
+        guard !externals.isEmpty,
+              externals.allSatisfy({ CGDisplayIsActive($0.displayID) != 0 }) else {
+            return nil
+        }
         return DisplayArrangementPolicy.currentPlacement(
             builtin: frame(for: builtin),
             externals: externals.map(frame(for:))
