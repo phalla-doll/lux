@@ -291,7 +291,7 @@ final class DisplayManager: ObservableObject {
         }
 
         self.displays = nextDisplays
-        for display in nextDisplays where display.isSoftwareControlled || syncExternalAutoBrightness {
+        for display in nextDisplays where !display.isBuiltin && (display.isSoftwareControlled || syncExternalAutoBrightness) {
             softwareBrightness.reapplyIfActive(for: display.id)
         }
 
@@ -332,7 +332,7 @@ final class DisplayManager: ObservableObject {
         guard didRestore else { return }
         suppressReconfigUntil = Date().addingTimeInterval(2.0)
         if let idx = displays.firstIndex(where: { $0.id == display.id }) {
-            displays[idx].hiDPI = hiDPIController.inspect(displayID: display.id, isBuiltin: false)
+            displays[idx].hiDPI = hiDPIController.inspect(displayID: display.id, isBuiltin: displays[idx].isBuiltin)
         }
         scheduleHiDPIRefresh()
     }
