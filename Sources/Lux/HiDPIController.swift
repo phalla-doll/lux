@@ -13,6 +13,7 @@ struct HiDPIProbeResult: Sendable {
 @MainActor
 final class HiDPIController {
     private static let savedResolutionsDefaultsKey = "lux.hidpi.savedResolutions"
+    private static let lastLoDPIDefaultsKey = "lux.hidpi.lastLoDPI"
     private static let virtualEnabledDefaultsKey = "lux.hidpi.virtualEnabled"
     nonisolated private static let nativeFlagMask: UInt32 = 0x0200_0000
     nonisolated private static let defaultFlagMask: UInt32 = 0x0000_0004
@@ -31,6 +32,8 @@ final class HiDPIController {
 
     private var sessionsByPhysical: [CGDirectDisplayID: VirtualMirrorSession] = [:]
     private var physicalByVirtual: [CGDirectDisplayID: CGDirectDisplayID] = [:]
+    private var retiredVirtualDisplayIDs: Set<CGDirectDisplayID> = []
+    private var virtualOperationsInFlight: Set<CGDirectDisplayID> = []
     private var inspectionCache: [CGDirectDisplayID: HiDPIState] = [:]
     private var nativePanelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
     private var inspectionGeneration: UInt64 = 0
@@ -42,7 +45,7 @@ final class HiDPIController {
     // MARK: - Virtual Display Mapping Helpers
 
     func isOwnedVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
-        physicalByVirtual[displayID] != nil
+        physicalByVirtual[displayID] != nil || retiredVirtualDisplayIDs.contains(displayID)
     }
 
     /// Maps a Lux-owned virtual mirror display ID back to its underlying physical `CGDirectDisplayID`.
@@ -239,7 +242,7 @@ final class HiDPIController {
         currentState: HiDPIState,
         displayName: String,
         persistenceKey: String
-    ) -> Bool {
+    ) async -> Bool {
         switch currentState.capability {
         case .unsupported:
             return false
@@ -249,7 +252,11 @@ final class HiDPIController {
                     HiDPISavedResolution(width: currentState.activeWidth, height: currentState.activeHeight),
                     for: persistenceKey
                 )
-                return disableNativeHiDPI(for: displayID, currentState: currentState)
+                return disableNativeHiDPI(
+                    for: displayID,
+                    currentState: currentState,
+                    preferredLoDPI: lastLoDPI(for: persistenceKey)
+                )
             } else {
                 let target = HiDPIPolicy.preferredNativeHiDPITarget(
                     currentWidth: currentState.activeWidth,
@@ -258,6 +265,7 @@ final class HiDPIController {
                     availableHiDPIOptions: options
                 )
                 guard let target else { return false }
+                recordLastLoDPI(from: currentState, for: persistenceKey)
                 return applyNativeOption(target, for: displayID, persistenceKey: persistenceKey)
             }
         case .virtualFallback(let presets):
@@ -273,10 +281,13 @@ final class HiDPIController {
                 let target = HiDPIPolicy.defaultVirtualPreset(
                     nativeWidth: nativeSize.width,
                     saved: savedResolution(for: persistenceKey),
-                    presets: presets
+                    presets: presets,
+                    currentWidth: currentState.activeWidth,
+                    currentHeight: currentState.activeHeight
                 )
                 guard let target else { return false }
-                return enableVirtualHiDPI(
+                recordLastLoDPI(from: currentState, for: persistenceKey)
+                return await enableVirtualHiDPI(
                     target,
                     presets: presets,
                     for: displayID,
@@ -295,16 +306,22 @@ final class HiDPIController {
         currentState: HiDPIState,
         displayName: String,
         persistenceKey: String
-    ) -> Bool {
+    ) async -> Bool {
         switch currentState.capability {
         case .unsupported:
             return false
         case .native:
             guard !option.isVirtual else { return false }
+            if !currentState.isEnabled {
+                recordLastLoDPI(from: currentState, for: persistenceKey)
+            }
             return applyNativeOption(option, for: displayID, persistenceKey: persistenceKey)
         case .virtualFallback(let presets):
             guard option.isVirtual else { return false }
-            return enableVirtualHiDPI(
+            if !currentState.isEnabled {
+                recordLastLoDPI(from: currentState, for: persistenceKey)
+            }
+            return await enableVirtualHiDPI(
                 option,
                 presets: presets,
                 for: displayID,
@@ -314,6 +331,22 @@ final class HiDPIController {
         }
     }
 
+    /// Whether a display should have Virtual HiDPI restored on launch/hotplug.
+    func shouldRestoreVirtualHiDPI(
+        for displayID: CGDirectDisplayID,
+        state: HiDPIState,
+        persistenceKey: String
+    ) -> Bool {
+        guard case .virtualFallback = state.capability,
+              !state.isEnabled,
+              sessionsByPhysical[displayID] == nil,
+              !virtualOperationsInFlight.contains(displayID),
+              virtualEnabledPreference(for: persistenceKey) else {
+            return false
+        }
+        return true
+    }
+
     /// Restores Virtual HiDPI on launch/hotplug only for sub-4K monitors where the user previously enabled it.
     @discardableResult
     func restoreVirtualHiDPIIfNeeded(
@@ -321,7 +354,7 @@ final class HiDPIController {
         state: HiDPIState,
         displayName: String,
         persistenceKey: String
-    ) -> Bool {
+    ) async -> Bool {
         guard case .virtualFallback(let presets) = state.capability,
               !state.isEnabled,
               virtualEnabledPreference(for: persistenceKey) else {
@@ -335,10 +368,12 @@ final class HiDPIController {
         let target = HiDPIPolicy.defaultVirtualPreset(
             nativeWidth: nativeSize.width,
             saved: savedResolution(for: persistenceKey),
-            presets: presets
+            presets: presets,
+            currentWidth: state.activeWidth,
+            currentHeight: state.activeHeight
         )
         guard let target else { return false }
-        return enableVirtualHiDPI(
+        return await enableVirtualHiDPI(
             target,
             presets: presets,
             for: displayID,
@@ -351,6 +386,7 @@ final class HiDPIController {
 
     /// Tears down virtual mirrors for any physical displays that were unplugged.
     func pruneDisconnected(onlineIDs: Set<CGDirectDisplayID>) {
+        retiredVirtualDisplayIDs.formIntersection(onlineIDs)
         let stalePhysicalIDs = sessionsByPhysical.keys.filter { !onlineIDs.contains($0) }
         for physicalID in stalePhysicalIDs {
             teardownSession(for: physicalID, unmirrorFirst: false)
@@ -391,7 +427,11 @@ final class HiDPIController {
         return true
     }
 
-    private func disableNativeHiDPI(for displayID: CGDirectDisplayID, currentState: HiDPIState) -> Bool {
+    private func disableNativeHiDPI(
+        for displayID: CGDirectDisplayID,
+        currentState: HiDPIState,
+        preferredLoDPI: HiDPISavedResolution?
+    ) -> Bool {
         let rawModes = Self.copyAllCGModes(for: displayID)
         let descriptors = rawModes.map(Self.descriptor(from:))
         let nativeSize = nativePanelSize(
@@ -405,7 +445,8 @@ final class HiDPIController {
             nativeWidth: nativeSize.width,
             nativeHeight: nativeSize.height,
             preferredRefreshRate: currentState.activeRefreshRate,
-            modes: descriptors
+            modes: descriptors,
+            preferredLoDPI: preferredLoDPI
         ) else {
             return false
         }
@@ -449,10 +490,18 @@ final class HiDPIController {
         for physicalID: CGDirectDisplayID,
         displayName: String,
         persistenceKey: String
-    ) -> Bool {
+    ) async -> Bool {
+        guard !virtualOperationsInFlight.contains(physicalID) else { return false }
+        virtualOperationsInFlight.insert(physicalID)
+        defer { virtualOperationsInFlight.remove(physicalID) }
+
         // Fast path: if a virtual display is already mirroring this monitor, switch its HiDPI mode in-place.
         if var existing = sessionsByPhysical[physicalID] {
             let virtualID = existing.handle.displayID
+            if existing.activeOption.width == option.width,
+               existing.activeOption.height == option.height {
+                return true
+            }
             let rawModes = Self.copyAllCGModes(for: virtualID)
             if let matchingMode = bestMatchingCGMode(
                 in: rawModes,
@@ -468,25 +517,32 @@ final class HiDPIController {
                 return true
             }
             // Otherwise rebuild cleanly with updated modes.
+            let oldVirtualID = virtualID
             teardownSession(for: physicalID, unmirrorFirst: true)
+            await waitUntilVirtualDisplaysGone([oldVirtualID], timeout: 2.0)
         }
+
+        let retiringIDs = Array(retiredVirtualDisplayIDs)
+        await waitUntilVirtualDisplaysGone(retiringIDs, timeout: 2.0)
 
         let maxPxW = UInt32(max(option.pixelWidth, presets.map(\.pixelWidth).max() ?? option.pixelWidth))
         let maxPxH = UInt32(max(option.pixelHeight, presets.map(\.pixelHeight).max() ?? option.pixelHeight))
         let physicalSizeMM = CGDisplayScreenSize(physicalID)
 
-        // Put the requested option first so macOS defaults directly to it, followed by the rest of the presets.
+        // Pass logical point dimensions to CGVirtualDisplayMode so macOS synthesizes usable
+        // 2x HiDPI variants up to the descriptor's backing-pixel limit. Put the requested
+        // option first, followed by the rest of the presets.
         var orderedSpecs: [VirtualDisplayBridge.ModeSpec] = [
             VirtualDisplayBridge.ModeSpec(
-                pixelWidth: UInt32(option.pixelWidth),
-                pixelHeight: UInt32(option.pixelHeight),
+                width: UInt32(option.width),
+                height: UInt32(option.height),
                 refreshRate: option.refreshRate
             )
         ]
         for preset in presets where preset.id != option.id {
             let spec = VirtualDisplayBridge.ModeSpec(
-                pixelWidth: UInt32(preset.pixelWidth),
-                pixelHeight: UInt32(preset.pixelHeight),
+                width: UInt32(preset.width),
+                height: UInt32(preset.height),
                 refreshRate: preset.refreshRate
             )
             if !orderedSpecs.contains(spec) {
@@ -497,6 +553,7 @@ final class HiDPIController {
         let serial = nextVirtualSerial
         nextVirtualSerial &+= 1
         if nextVirtualSerial == 0 { nextVirtualSerial = 1 }
+        let productID = Self.virtualProductID(pixelWidth: option.pixelWidth, pixelHeight: option.pixelHeight)
 
         guard let handle = VirtualDisplayBridge.createDisplay(
             name: "\(displayName) HiDPI",
@@ -504,6 +561,7 @@ final class HiDPIController {
             maxPixelsHigh: maxPxH,
             sizeInMillimeters: physicalSizeMM,
             serialNum: serial,
+            productID: productID,
             modes: orderedSpecs,
             onTermination: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -517,7 +575,6 @@ final class HiDPIController {
         ) else {
             return false
         }
-
         let virtualID = handle.displayID
 
         // Register ownership before committing mirror so reconfiguration callbacks ignore the virtual ID.
@@ -531,30 +588,46 @@ final class HiDPIController {
         )
         physicalByVirtual[virtualID] = physicalID
 
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+        // The WindowServer registers the virtual display asynchronously and delivers modes
+        // through the app event loop; configuring it before it is ready fails with 1001.
+        guard await waitUntilVirtualDisplayReady(virtualID, option: option, timeout: 2.0) else {
             teardownSession(for: physicalID, unmirrorFirst: false)
             return false
         }
 
-        // Explicitly select the requested HiDPI mode on the virtual display when available.
-        let virtualModes = Self.copyAllCGModes(for: virtualID)
-        if let targetMode = bestMatchingCGMode(
-            in: virtualModes,
-            width: option.width,
-            height: option.height,
-            isHiDPI: true,
-            preferredRefreshRate: option.refreshRate
-        ) {
-            _ = CGConfigureDisplayWithDisplayMode(config, virtualID, targetMode, nil)
+        var applied = false
+        for attempt in 1...3 {
+            if Task.isCancelled { break }
+            let virtualModes = Self.copyAllCGModes(for: virtualID)
+            let targetMode = bestMatchingCGMode(
+                in: virtualModes,
+                width: option.width,
+                height: option.height,
+                isHiDPI: true,
+                preferredRefreshRate: option.refreshRate
+            )
+            var config: CGDisplayConfigRef?
+            guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                continue
+            }
+            if let targetMode {
+                _ = CGConfigureDisplayWithDisplayMode(config, virtualID, targetMode, nil)
+            }
+            let mirrorResult = CGConfigureDisplayMirrorOfDisplay(config, physicalID, virtualID)
+            if mirrorResult != .success {
+                CGCancelDisplayConfiguration(config)
+            } else {
+                let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
+                if completeResult == .success {
+                    applied = true
+                    break
+                }
+            }
+            if !Self.onlineDisplayIDs().contains(virtualID) { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
-
-        guard CGConfigureDisplayMirrorOfDisplay(config, physicalID, virtualID) == .success else {
-            CGCancelDisplayConfiguration(config)
-            teardownSession(for: physicalID, unmirrorFirst: false)
-            return false
-        }
-        guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
+        guard applied else {
             teardownSession(for: physicalID, unmirrorFirst: false)
             return false
         }
@@ -574,7 +647,9 @@ final class HiDPIController {
 
     private func teardownSession(for physicalID: CGDirectDisplayID, unmirrorFirst: Bool) {
         guard let session = sessionsByPhysical.removeValue(forKey: physicalID) else { return }
-        physicalByVirtual.removeValue(forKey: session.handle.displayID)
+        let virtualID = session.handle.displayID
+        physicalByVirtual.removeValue(forKey: virtualID)
+        retiredVirtualDisplayIDs.insert(virtualID)
         invalidateInspectionCache(for: physicalID)
 
         if unmirrorFirst {
@@ -585,6 +660,67 @@ final class HiDPIController {
             }
         }
         session.handle.invalidate()
+    }
+
+    private func waitUntilVirtualDisplayReady(
+        _ virtualID: CGDirectDisplayID,
+        option: HiDPIResolutionOption,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if Task.isCancelled { return false }
+            if Self.onlineDisplayIDs().contains(virtualID),
+               CGDisplayCopyDisplayMode(virtualID) != nil {
+                let modes = Self.copyAllCGModes(for: virtualID)
+                if bestMatchingCGMode(
+                    in: modes,
+                    width: option.width,
+                    height: option.height,
+                    isHiDPI: true,
+                    preferredRefreshRate: option.refreshRate
+                ) != nil {
+                    return true
+                }
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
+    }
+
+    private func waitUntilVirtualDisplaysGone(
+        _ displayIDs: [CGDirectDisplayID],
+        timeout: TimeInterval
+    ) async {
+        guard !displayIDs.isEmpty else { return }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let online = Set(Self.onlineDisplayIDs())
+            retiredVirtualDisplayIDs.formIntersection(online)
+            if displayIDs.allSatisfy({ !online.contains($0) }) {
+                return
+            }
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let online = Set(Self.onlineDisplayIDs())
+        retiredVirtualDisplayIDs.formIntersection(online)
+    }
+
+    nonisolated private static func onlineDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    /// Varies the synthetic product ID per resolution because macOS remembers mode
+    /// preferences per vendor+product (ignoring serial numbers).
+    nonisolated private static func virtualProductID(pixelWidth: Int, pixelHeight: Int) -> UInt32 {
+        0x4000_0000
+            | ((UInt32(truncatingIfNeeded: pixelWidth) & 0xFFFF) << 16)
+            | (UInt32(truncatingIfNeeded: pixelHeight) & 0xFFFF)
     }
 
     // MARK: - CoreGraphics Mode Utilities
@@ -648,6 +784,26 @@ final class HiDPIController {
         var dict = UserDefaults.standard.dictionary(forKey: Self.savedResolutionsDefaultsKey) as? [String: [String: Int]] ?? [:]
         dict[key] = ["w": resolution.width, "h": resolution.height]
         UserDefaults.standard.set(dict, forKey: Self.savedResolutionsDefaultsKey)
+    }
+
+    /// Remembers the logical resolution a display was at before HiDPI was enabled, so toggling
+    /// HiDPI back off restores that resolution instead of matching the HiDPI size.
+    private func recordLastLoDPI(from state: HiDPIState, for key: String) {
+        guard !state.isEnabled, state.activeWidth > 0, state.activeHeight > 0 else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: Self.lastLoDPIDefaultsKey) as? [String: [String: Int]] ?? [:]
+        dict[key] = ["w": state.activeWidth, "h": state.activeHeight]
+        UserDefaults.standard.set(dict, forKey: Self.lastLoDPIDefaultsKey)
+    }
+
+    private func lastLoDPI(for key: String) -> HiDPISavedResolution? {
+        guard let dict = UserDefaults.standard.dictionary(forKey: Self.lastLoDPIDefaultsKey) as? [String: [String: Int]],
+              let entry = dict[key],
+              let w = entry["w"],
+              let h = entry["h"],
+              w > 0, h > 0 else {
+            return nil
+        }
+        return HiDPISavedResolution(width: w, height: h)
     }
 
     private func virtualEnabledPreference(for key: String) -> Bool {

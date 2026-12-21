@@ -77,9 +77,12 @@ enum VirtualDisplayBridge {
         return true
     }()
 
+    /// Mode passed to `CGVirtualDisplayMode`. `width`/`height` are the logical point
+    /// dimensions; with `hiDPI` enabled macOS also synthesizes the 2x backing mode up to
+    /// the descriptor's `maxPixelsWide`/`maxPixelsHigh` limits.
     struct ModeSpec: Equatable {
-        let pixelWidth: UInt32
-        let pixelHeight: UInt32
+        let width: UInt32
+        let height: UInt32
         let refreshRate: Double
     }
 
@@ -112,6 +115,7 @@ enum VirtualDisplayBridge {
         maxPixelsHigh: UInt32,
         sizeInMillimeters: CGSize,
         serialNum: UInt32,
+        productID: UInt32 = 0x0001,
         modes: [ModeSpec],
         onTermination: @escaping @Sendable () -> Void
     ) -> Handle? {
@@ -135,7 +139,7 @@ enum VirtualDisplayBridge {
 
         // Distinct non-Apple synthetic vendor/product IDs for Lux virtual displays
         callSetUInt32(descriptor, selSetVendorID, 0x4C58)   // 'LX'
-        callSetUInt32(descriptor, selSetProductID, 0x0001)
+        callSetUInt32(descriptor, selSetProductID, productID)
         callSetUInt32(descriptor, selSetSerialNum, max(1, serialNum))
 
         // Standard sRGB/Rec.709 primaries
@@ -176,7 +180,7 @@ enum VirtualDisplayBridge {
         var modeObjects: [AnyObject] = []
         modeObjects.reserveCapacity(modes.count)
         for spec in modes {
-            if let modeObj = allocInitMode(modeCls, width: spec.pixelWidth, height: spec.pixelHeight, refreshRate: spec.refreshRate) {
+            if let modeObj = allocInitMode(modeCls, width: spec.width, height: spec.height, refreshRate: spec.refreshRate) {
                 modeObjects.append(modeObj)
             }
         }

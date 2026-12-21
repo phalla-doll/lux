@@ -269,16 +269,6 @@ final class DisplayManager: ObservableObject {
                     hiDPI: hiDPIState
                 ))
             } else {
-                if hiDPIController.restoreVirtualHiDPIIfNeeded(
-                    for: id,
-                    state: hiDPIState,
-                    displayName: name,
-                    persistenceKey: persistenceKey
-                ) {
-                    suppressReconfigUntil = Date().addingTimeInterval(2.0)
-                    hiDPIState = hiDPIController.inspect(displayID: id, isBuiltin: false)
-                }
-
                 let initialMode: DisplayControlMode
                 if let existing {
                     initialMode = existing.controlMode
@@ -317,7 +307,34 @@ final class DisplayManager: ObservableObject {
             refreshExternalBrightnessAsync(includeSoftwareDisplays: true)
         }
 
+        for display in nextDisplays where !display.isBuiltin {
+            if hiDPIController.shouldRestoreVirtualHiDPI(
+                for: display.id,
+                state: display.hiDPI,
+                persistenceKey: display.persistenceKey
+            ) {
+                Task { @MainActor [weak self] in
+                    await self?.restoreVirtualHiDPI(for: display)
+                }
+            }
+        }
+
         runPendingDisplayRefreshIfNeeded()
+    }
+
+    private func restoreVirtualHiDPI(for display: ManagedDisplay) async {
+        let didRestore = await hiDPIController.restoreVirtualHiDPIIfNeeded(
+            for: display.id,
+            state: display.hiDPI,
+            displayName: display.name,
+            persistenceKey: display.persistenceKey
+        )
+        guard didRestore else { return }
+        suppressReconfigUntil = Date().addingTimeInterval(2.0)
+        if let idx = displays.firstIndex(where: { $0.id == display.id }) {
+            displays[idx].hiDPI = hiDPIController.inspect(displayID: display.id, isBuiltin: false)
+        }
+        scheduleHiDPIRefresh()
     }
 
     private func runPendingDisplayRefreshIfNeeded() {
@@ -428,15 +445,27 @@ final class DisplayManager: ObservableObject {
             return
         }
         let display = displays[idx]
-        suppressReconfigUntil = Date().addingTimeInterval(2.0)
-        if hiDPIController.toggleHiDPI(
-            for: displayID,
-            currentState: display.hiDPI,
-            displayName: display.name,
-            persistenceKey: display.persistenceKey
-        ) {
-            displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
-            scheduleHiDPIRefresh()
+        let state = display.hiDPI
+        let name = display.name
+        let persistenceKey = display.persistenceKey
+        suppressReconfigUntil = Date().addingTimeInterval(3.0)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let didChange = await self.hiDPIController.toggleHiDPI(
+                for: displayID,
+                currentState: state,
+                displayName: name,
+                persistenceKey: persistenceKey
+            )
+            if didChange,
+               let idx = self.displays.firstIndex(where: { $0.id == displayID }) {
+                self.suppressReconfigUntil = Date().addingTimeInterval(2.0)
+                self.displays[idx].hiDPI = self.hiDPIController.inspect(
+                    displayID: displayID,
+                    isBuiltin: self.displays[idx].isBuiltin
+                )
+                self.scheduleHiDPIRefresh()
+            }
         }
     }
 
@@ -451,16 +480,28 @@ final class DisplayManager: ObservableObject {
            display.hiDPI.activeHeight == option.height {
             return
         }
-        suppressReconfigUntil = Date().addingTimeInterval(2.0)
-        if hiDPIController.selectResolution(
-            option,
-            for: displayID,
-            currentState: display.hiDPI,
-            displayName: display.name,
-            persistenceKey: display.persistenceKey
-        ) {
-            displays[idx].hiDPI = hiDPIController.inspect(displayID: displayID, isBuiltin: display.isBuiltin)
-            scheduleHiDPIRefresh()
+        let state = display.hiDPI
+        let name = display.name
+        let persistenceKey = display.persistenceKey
+        suppressReconfigUntil = Date().addingTimeInterval(3.0)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let didChange = await self.hiDPIController.selectResolution(
+                option,
+                for: displayID,
+                currentState: state,
+                displayName: name,
+                persistenceKey: persistenceKey
+            )
+            if didChange,
+               let idx = self.displays.firstIndex(where: { $0.id == displayID }) {
+                self.suppressReconfigUntil = Date().addingTimeInterval(2.0)
+                self.displays[idx].hiDPI = self.hiDPIController.inspect(
+                    displayID: displayID,
+                    isBuiltin: self.displays[idx].isBuiltin
+                )
+                self.scheduleHiDPIRefresh()
+            }
         }
     }
 
