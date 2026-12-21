@@ -285,10 +285,15 @@ public enum HiDPIPolicy: Sendable {
             return modeMajor > (major / 2) || (modePixelMajor == major && modeMajor >= 1920)
         }
 
-        if hasUsableNativeHiDPI {
-            let minVisibleMajor = max(minLogicalWidth, Int(Double(major) * 0.38))
-            let filtered = nativeHiDPIModes.filter { max($0.width, $0.height) >= minVisibleMajor }
-            let options = (filtered.isEmpty ? nativeHiDPIModes : filtered).map {
+        // Only keep native HiDPI modes large enough for desktop use (>= 1280pt major axis and
+        // >= 38% of the panel's native major axis). If none clear that bar, the panel is treated
+        // as having no usable native HiDPI (e.g. a 1080p panel whose only HiDPI modes are tiny
+        // 960x540 / 1024x576 downscales) and routed to Virtual HiDPI, where full-size presets exist.
+        let minVisibleMajor = max(minLogicalWidth, Int(Double(major) * 0.38))
+        let visibleNativeHiDPIModes = nativeHiDPIModes.filter { max($0.width, $0.height) >= minVisibleMajor }
+
+        if hasUsableNativeHiDPI, !visibleNativeHiDPIModes.isEmpty {
+            let options = visibleNativeHiDPIModes.map {
                 HiDPIResolutionOption(
                     width: $0.width,
                     height: $0.height,
@@ -299,10 +304,10 @@ public enum HiDPIPolicy: Sendable {
                     isVirtual: false
                 )
             }
-            return options.isEmpty ? .unsupported(.noSupportedModes) : .native(options)
+            return .native(options)
         }
 
-        // Sub-4K external monitor without usable native HiDPI -> check Virtual HiDPI eligibility.
+        // External monitor without usable native HiDPI -> check Virtual HiDPI eligibility.
         let normalizedRotation = abs(rotationDegrees).truncatingRemainder(dividingBy: 360.0)
         let isUnrotated = normalizedRotation < 1.0 || abs(normalizedRotation - 360.0) < 1.0
         guard isUnrotated else {
@@ -466,7 +471,8 @@ public enum HiDPIPolicy: Sendable {
         nativeWidth: Int,
         nativeHeight: Int,
         preferredRefreshRate: Double,
-        modes: [DisplayModeDescriptor]
+        modes: [DisplayModeDescriptor],
+        preferredLoDPI: HiDPISavedResolution? = nil
     ) -> DisplayModeDescriptor? {
         let loDPIModes = deduplicatedModes(
             from: modes,
@@ -477,6 +483,11 @@ public enum HiDPIPolicy: Sendable {
         )
         guard !loDPIModes.isEmpty else { return nil }
 
+        // 0. Restore the logical resolution the display was at before HiDPI was enabled
+        if let preferredLoDPI,
+           let restored = loDPIModes.first(where: { $0.width == preferredLoDPI.width && $0.height == preferredLoDPI.height }) {
+            return restored
+        }
         // 1. Exact logical size match (e.g. 2560x1440 HiDPI -> 2560x1440 LoDPI)
         if let exact = loDPIModes.first(where: { $0.width == currentWidth && $0.height == currentHeight }) {
             return exact
@@ -489,17 +500,27 @@ public enum HiDPIPolicy: Sendable {
         return loDPIModes.min { abs($0.width - currentWidth) < abs($1.width - currentWidth) }
     }
 
-    /// Selects the default virtual HiDPI preset when enabling Virtual HiDPI for a sub-4K monitor.
+    /// Selects the default virtual HiDPI preset when enabling Virtual HiDPI for a monitor.
+    /// Prefers keeping the current logical resolution, then the last saved preset, then 80% of native.
     public static func defaultVirtualPreset(
         nativeWidth: Int,
         saved: HiDPISavedResolution?,
-        presets: [HiDPIResolutionOption]
+        presets: [HiDPIResolutionOption],
+        currentWidth: Int? = nil,
+        currentHeight: Int? = nil
     ) -> HiDPIResolutionOption? {
         guard !presets.isEmpty else { return nil }
+        // 1. Keep the current logical size so enabling HiDPI does not change the resolution
+        if let currentWidth, let currentHeight,
+           let current = presets.first(where: { $0.width == currentWidth && $0.height == currentHeight }) {
+            return current
+        }
+        // 2. Last user-selected HiDPI resolution for this monitor
         if let saved,
            let match = presets.first(where: { $0.width == saved.width && $0.height == saved.height }) {
             return match
         }
+        // 3. Fallback heuristic: ~80% of the panel's native width
         let targetWidth = Int(round(Double(nativeWidth) * 0.80))
         return presets.min { abs($0.width - targetWidth) < abs($1.width - targetWidth) }
     }

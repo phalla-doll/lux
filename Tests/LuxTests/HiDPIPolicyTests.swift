@@ -219,6 +219,51 @@ struct HiDPIPolicyTests {
         #expect(tinyDisplay == .unsupported(.invalidDisplayGeometry))
     }
 
+    /// Real DELL P2414H (1920x1080 panel) mode list: macOS exposes only tiny downscaled HiDPI modes
+    /// (960x540 and 1024x576) and no 1920x1080 HiDPI mode.
+    private static let dell1080pWithTinyHiDPIModes: [DisplayModeDescriptor] = [
+        DisplayModeDescriptor(width: 800, height: 600, pixelWidth: 1600, pixelHeight: 1200, refreshRate: 60),
+        DisplayModeDescriptor(width: 960, height: 540, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60, isNative: true),
+        DisplayModeDescriptor(width: 1024, height: 576, pixelWidth: 2048, pixelHeight: 1152, refreshRate: 60),
+        DisplayModeDescriptor(width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60, isNative: true, isDefault: true)
+    ]
+
+    @Test("1080p panel with only tiny native HiDPI modes routes to Virtual HiDPI instead of native")
+    func fullHD1080pWithTinyHiDPIModesUsesVirtualFallback() {
+        let native = HiDPIPolicy.nativePanelSize(from: Self.dell1080pWithTinyHiDPIModes, fallbackWidth: 0, fallbackHeight: 0)
+        #expect(native.width == 1920)
+        #expect(native.height == 1080)
+
+        let capability = HiDPIPolicy.evaluateCapability(
+            isBuiltin: false,
+            isExternallyMirrored: false,
+            rotationDegrees: 0,
+            nativeWidth: native.width,
+            nativeHeight: native.height,
+            preferredRefreshRate: 60,
+            modes: Self.dell1080pWithTinyHiDPIModes,
+            virtualDisplayAPIAvailable: true
+        )
+
+        guard case .virtualFallback(let presets) = capability else {
+            Issue.record("Expected .virtualFallback for 1080p panel with only tiny HiDPI modes, got \(capability)")
+            return
+        }
+        // Full-size preset preserves the 1920x1080 logical resolution
+        #expect(presets.contains { $0.width == 1920 && $0.height == 1080 && $0.pixelWidth == 3840 && $0.pixelHeight == 2160 })
+
+        // Enabling HiDPI from 1920x1080 keeps 1920x1080
+        let target = HiDPIPolicy.defaultVirtualPreset(
+            nativeWidth: native.width,
+            saved: nil,
+            presets: presets,
+            currentWidth: 1920,
+            currentHeight: 1080
+        )
+        #expect(target?.width == 1920)
+        #expect(target?.height == 1080)
+    }
+
     @Test("Native HiDPI toggle picks exact logical match, saved mode, or closest mode")
     func nativeToggleTargetSelection() {
         guard case .native(let options) = HiDPIPolicy.evaluateCapability(
@@ -285,5 +330,47 @@ struct HiDPIPolicyTests {
         )
         #expect(nativeLoDPI?.width == 3840)
         #expect(nativeLoDPI?.isHiDPI == false)
+
+        // Toggling OFF restores the pre-enable LoDPI resolution even when the current HiDPI size exists in LoDPI
+        let restoredLoDPI = HiDPIPolicy.preferredNativeLoDPITarget(
+            currentWidth: 2560,
+            currentHeight: 1440,
+            nativeWidth: 3840,
+            nativeHeight: 2160,
+            preferredRefreshRate: 60,
+            modes: Self.dell4KModes,
+            preferredLoDPI: HiDPISavedResolution(width: 3840, height: 2160)
+        )
+        #expect(restoredLoDPI?.width == 3840)
+        #expect(restoredLoDPI?.height == 2160)
+        #expect(restoredLoDPI?.isHiDPI == false)
+    }
+
+    @Test("Default virtual preset keeps current logical size before saved or heuristic")
+    func virtualPresetPrefersCurrentLogicalSize() {
+        let presets = HiDPIPolicy.generateVirtualHiDPIPresets(
+            nativeWidth: 2560,
+            nativeHeight: 1440,
+            refreshRate: 75
+        )
+
+        // Current logical size wins over a saved different preset
+        let keepCurrent = HiDPIPolicy.defaultVirtualPreset(
+            nativeWidth: 2560,
+            saved: HiDPISavedResolution(width: 2048, height: 1152),
+            presets: presets,
+            currentWidth: 1920,
+            currentHeight: 1080
+        )
+        #expect(keepCurrent?.width == 1920)
+        #expect(keepCurrent?.height == 1080)
+
+        // Without a current size, saved wins
+        let savedWins = HiDPIPolicy.defaultVirtualPreset(
+            nativeWidth: 2560,
+            saved: HiDPISavedResolution(width: 2048, height: 1152),
+            presets: presets
+        )
+        #expect(savedWins?.width == 2048)
     }
 }
