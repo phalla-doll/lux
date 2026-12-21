@@ -42,6 +42,9 @@ final class SoftwareBrightnessController {
 
     /// Applies normalized brightness (`0.0...1.0`) to an external display via its gamma LUT.
     func setBrightness(normalized: Double, for displayID: CGDirectDisplayID, force: Bool = false) {
+        // Built-in Retina displays are brightness-controlled natively via DisplayServices only;
+        // never touch their ColorSync gamma tables.
+        guard CGDisplayIsBuiltin(displayID) == 0 else { return }
         let clamped = max(0.0, min(1.0, normalized))
         let baseline = captureBaselineIfNeeded(for: displayID)
         activeLevels[displayID] = clamped

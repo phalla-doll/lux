@@ -137,6 +137,9 @@ final class HiDPIController {
         displayID: CGDirectDisplayID,
         isBuiltin: Bool
     ) -> HiDPIProbeResult {
+        // Treat the CoreGraphics flag as authoritative so a mispassed hint can never classify
+        // a built-in Retina display as an external one.
+        let effectiveIsBuiltin = isBuiltin || CGDisplayIsBuiltin(displayID) != 0
         let interval = LuxSignpost.signposter.beginInterval("HiDPIProbe")
         defer { LuxSignpost.signposter.endInterval("HiDPIProbe", interval) }
 
@@ -148,7 +151,7 @@ final class HiDPIController {
         let rawHz = currentMode?.refreshRate ?? 60.0
         let activeHz = rawHz > 1.0 ? rawHz : 60.0
 
-        if isBuiltin {
+        if effectiveIsBuiltin {
             let state = HiDPIState(
                 capability: .unsupported(.builtinDisplay),
                 isEnabled: activePxW > activeW,
@@ -243,6 +246,7 @@ final class HiDPIController {
         displayName: String,
         persistenceKey: String
     ) async -> Bool {
+        guard !Self.isBuiltinDisplay(displayID) else { return false }
         switch currentState.capability {
         case .unsupported:
             return false
@@ -307,6 +311,7 @@ final class HiDPIController {
         displayName: String,
         persistenceKey: String
     ) async -> Bool {
+        guard !Self.isBuiltinDisplay(displayID) else { return false }
         switch currentState.capability {
         case .unsupported:
             return false
@@ -338,6 +343,7 @@ final class HiDPIController {
         persistenceKey: String
     ) -> Bool {
         guard case .virtualFallback = state.capability,
+              !Self.isBuiltinDisplay(displayID),
               !state.isEnabled,
               sessionsByPhysical[displayID] == nil,
               !virtualOperationsInFlight.contains(displayID),
@@ -356,6 +362,7 @@ final class HiDPIController {
         persistenceKey: String
     ) async -> Bool {
         guard case .virtualFallback(let presets) = state.capability,
+              !Self.isBuiltinDisplay(displayID),
               !state.isEnabled,
               virtualEnabledPreference(for: persistenceKey) else {
             return false
@@ -713,6 +720,12 @@ final class HiDPIController {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
+    }
+
+    /// Built-in Retina displays are always managed natively by macOS; HiDPI control and
+    /// configuration changes are never permitted on them.
+    nonisolated static func isBuiltinDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsBuiltin(displayID) != 0
     }
 
     /// Varies the synthetic product ID per resolution because macOS remembers mode
