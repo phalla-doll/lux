@@ -61,7 +61,7 @@ public enum DisplayArrangementPolicy {
         externals: [DisplayArrangementFrame],
         placement: DisplayPlacement
     ) -> [DisplayOriginTarget] {
-        guard !externals.isEmpty else { return [] }
+        guard isValid(builtin), !externals.isEmpty, externals.allSatisfy(isValid) else { return [] }
         var targets: [DisplayOriginTarget] = []
 
         switch placement {
@@ -106,7 +106,7 @@ public enum DisplayArrangementPolicy {
         builtin: DisplayArrangementFrame,
         externals: [DisplayArrangementFrame]
     ) -> DisplayPlacement? {
-        guard !externals.isEmpty else { return nil }
+        guard isValid(builtin), !externals.isEmpty, externals.allSatisfy(isValid) else { return nil }
         let currentByKey = Dictionary(
             externals.map { ($0.key, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -125,5 +125,11 @@ public enum DisplayArrangementPolicy {
     private static func centeredX(container: DisplayArrangementFrame, item: DisplayArrangementFrame) -> Int {
         let raw = Double(container.x) + (Double(container.width) - Double(item.width)) / 2.0
         return Int(raw.rounded())
+    }
+
+    /// Offline/stale CoreGraphics display IDs report a zero-size bounds rect; never treat
+    /// them as arrangeable so a stale entry cannot yield bogus origins or a false match.
+    private static func isValid(_ frame: DisplayArrangementFrame) -> Bool {
+        frame.width > 0 && frame.height > 0
     }
 }

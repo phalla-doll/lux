@@ -451,9 +451,11 @@ final class DisplayManager: ObservableObject {
         guard targets.contains(where: \.isBuiltin), targets.contains(where: { !$0.isBuiltin }) else {
             return
         }
+        let previousSuppress = suppressReconfigUntil
         suppressReconfigUntil = Date().addingTimeInterval(3.0)
         let didChange = DisplayArrangementController.apply(placement: placement, displays: targets)
         guard didChange else {
+            suppressReconfigUntil = previousSuppress
             refreshArrangementPlacement()
             return
         }
