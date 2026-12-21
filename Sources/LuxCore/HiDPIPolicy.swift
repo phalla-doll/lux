@@ -37,7 +37,7 @@ public struct DisplayModeDescriptor: Equatable, Hashable, Sendable {
 }
 
 /// A deduplicated, user-selectable scaled resolution option for HiDPI display control.
-public struct HiDPIResolutionOption: Identifiable, Equatable, Hashable, Sendable {
+public struct HiDPIResolutionOption: Identifiable, Equatable, Hashable, Codable, Sendable {
     public let width: Int
     public let height: Int
     public let pixelWidth: Int

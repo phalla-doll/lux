@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "LuxCore", targets: ["LuxCore"]),
-        .executable(name: "Lux", targets: ["Lux"])
+        .executable(name: "Lux", targets: ["Lux"]),
+        .executable(name: "LuxHiDPIHelper", targets: ["LuxHiDPIHelper"])
     ],
     targets: [
         .target(
@@ -24,6 +25,15 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ServiceManagement")
+            ]
+        ),
+        .executableTarget(
+            name: "LuxHiDPIHelper",
+            dependencies: ["LuxCore"],
+            path: "Sources/LuxHiDPIHelper",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreGraphics")
             ]
         ),
         .testTarget(

@@ -1,8 +1,10 @@
 APP_NAME := Lux
+HELPER_NAME := LuxHiDPIHelper
 BUNDLE_ID := com.phalla.lux
 BUILD_DIR := build
 APP_BUNDLE := $(BUILD_DIR)/$(APP_NAME).app
 BIN_PATH := .build/release/$(APP_NAME)
+HELPER_BIN_PATH := .build/release/$(HELPER_NAME)
 ICON_SRC := AppIcon.icon
 ICON_BUILD := $(BUILD_DIR)/icon
 ICNS := $(ICON_BUILD)/AppIcon.icns
@@ -19,8 +21,11 @@ all: build
 
 build: $(APP_BUNDLE)
 
-$(BIN_PATH): $(wildcard Sources/Lux/*.swift) $(wildcard Sources/LuxCore/*.swift) Package.swift Makefile
+$(BIN_PATH): $(wildcard Sources/Lux/*.swift) $(wildcard Sources/LuxCore/*.swift) $(wildcard Sources/LuxHiDPIHelper/*.swift) Package.swift Makefile
 	swift build -c release -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker $(SDK_VERSION)
+
+$(HELPER_BIN_PATH): $(BIN_PATH)
+	@test -f $(HELPER_BIN_PATH)
 
 $(ICNS) $(ASSETS_CAR): $(ICON_SRC)/icon.json $(wildcard $(ICON_SRC)/Assets/*)
 	@mkdir -p $(ICON_BUILD)
@@ -37,10 +42,11 @@ $(ICNS) $(ASSETS_CAR): $(ICON_SRC)/icon.json $(wildcard $(ICON_SRC)/Assets/*)
 		--minimum-deployment-target 14.0 \
 		--platform macosx
 
-$(APP_BUNDLE): $(BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist Makefile
+$(APP_BUNDLE): $(BIN_PATH) $(HELPER_BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist Makefile
 	@rm -rf $(APP_BUNDLE)
-	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
+	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Helpers $(APP_BUNDLE)/Contents/Resources
 	cp $(BIN_PATH) $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
+	cp $(HELPER_BIN_PATH) $(APP_BUNDLE)/Contents/Helpers/$(HELPER_NAME)
 	cp Info.plist $(APP_BUNDLE)/Contents/Info.plist
 	cp $(ICNS) $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
 	cp $(ASSETS_CAR) $(APP_BUNDLE)/Contents/Resources/Assets.car
@@ -65,17 +71,28 @@ $(APP_BUNDLE): $(BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist Makefile
 	else \
 		echo "Signing $(APP_BUNDLE) with identity $$IDENTITY"; \
 	fi; \
+	codesign --force --sign "$$IDENTITY" $(APP_BUNDLE)/Contents/Helpers/$(HELPER_NAME) && \
 	codesign --force --deep --sign "$$IDENTITY" --identifier $(BUNDLE_ID) $(APP_BUNDLE)
 	@echo "Built $(APP_BUNDLE)"
 
 install: build
 	@pkill -x $(APP_NAME) 2>/dev/null || true
+	@pkill -x $(HELPER_NAME) 2>/dev/null || true
+	@for i in 1 2 3 4 5 6 7 8 9 10; do \
+		pgrep -x $(APP_NAME) >/dev/null 2>&1 || pgrep -x $(HELPER_NAME) >/dev/null 2>&1 || break; \
+		sleep 0.2; \
+	done
 	@rm -rf /Applications/$(APP_NAME).app
 	cp -R $(APP_BUNDLE) /Applications/$(APP_NAME).app
 	@echo "Installed to /Applications/$(APP_NAME).app"
 
 run: build
 	@pkill -x $(APP_NAME) 2>/dev/null || true
+	@pkill -x $(HELPER_NAME) 2>/dev/null || true
+	@for i in 1 2 3 4 5 6 7 8 9 10; do \
+		pgrep -x $(APP_NAME) >/dev/null 2>&1 || pgrep -x $(HELPER_NAME) >/dev/null 2>&1 || break; \
+		sleep 0.2; \
+	done
 	open $(APP_BUNDLE)
 
 check: build

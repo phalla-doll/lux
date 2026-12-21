@@ -119,9 +119,6 @@ final class DisplayManager: ObservableObject {
         self.syncExternalAutoBrightness = UserDefaults.standard.bool(forKey: Self.autoBrightnessSyncDefaultsKey)
         let savedOffsets = UserDefaults.standard.dictionary(forKey: Self.autoBrightnessOffsetsDefaultsKey) as? [String: Double] ?? [:]
         self.offsetStore = AutoBrightnessOffsetStore(offsets: savedOffsets)
-        self.hiDPIController.onVirtualDisplayTerminated = { [weak self] in
-            self?.refreshDisplays()
-        }
         setupObservers()
     }
 
@@ -155,7 +152,8 @@ final class DisplayManager: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
-        hiDPIController.teardownAll()
+        // Virtual HiDPI sessions are owned by the standalone `LuxHiDPIHelper` process and
+        // intentionally remain active after the Lux menu bar app quits.
         softwareBrightness.restoreAll()
     }
 
@@ -179,20 +177,21 @@ final class DisplayManager: ObservableObject {
         }
         let rawOnlineIDs = Array(ids.prefix(Int(count)))
 
-        hiDPIController.pruneDisconnected(onlineIDs: Set(rawOnlineIDs))
         hiDPIController.invalidateAllInspections()
-        let onlineIDs = rawOnlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
-
-        softwareBrightness.pruneDisconnected(onlineIDs: Set(onlineIDs))
 
         let generation = hiDPIController.currentInspectionGeneration()
+        let sessionGeneration = hiDPIController.currentSessionGeneration()
         let existingServices = reuseExistingDDC ? self.ddcServices : [:]
-        let virtualMirroredIDs = Set(onlineIDs.filter { hiDPIController.hasActiveVirtualMirror(for: $0) })
 
         isDisplayRefreshInFlight = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let interval = LuxSignpost.signposter.beginInterval("DisplayDiscoveryAndProbe")
             defer { LuxSignpost.signposter.endInterval("DisplayDiscoveryAndProbe", interval) }
+
+            let helperStatus = VirtualHiDPIHelperClient.queryStatusBlocking()
+            let ownedVirtualIDs = helperStatus?.ownedVirtualDisplayIDs ?? []
+            let virtualMirroredIDs = helperStatus?.activePhysicalDisplayIDs ?? []
+            let onlineIDs = rawOnlineIDs.filter { !ownedVirtualIDs.contains($0) }
 
             var displayLocations: [CGDirectDisplayID: String] = [:]
             var displayNames: [CGDirectDisplayID: String] = [:]
@@ -223,30 +222,40 @@ final class DisplayManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.completeDisplayRefresh(
+                    rawOnlineIDs: rawOnlineIDs,
                     onlineIDs: onlineIDs,
                     services: services,
                     probes: probes,
                     displayNames: displayNames,
-                    generation: generation
+                    helperStatus: helperStatus,
+                    generation: generation,
+                    sessionGeneration: sessionGeneration
                 )
             }
         }
     }
 
     private func completeDisplayRefresh(
+        rawOnlineIDs: [CGDirectDisplayID],
         onlineIDs: [CGDirectDisplayID],
         services: [CGDirectDisplayID: DDCService],
         probes: [CGDirectDisplayID: HiDPIProbeResult],
         displayNames: [CGDirectDisplayID: String],
-        generation: UInt64
+        helperStatus: VirtualHiDPIHelperStatus?,
+        generation: UInt64,
+        sessionGeneration: UInt64
     ) {
         isDisplayRefreshInFlight = false
+        hiDPIController.applyHelperStatus(helperStatus, expectedGeneration: sessionGeneration)
+        hiDPIController.pruneDisconnected(onlineIDs: Set(rawOnlineIDs))
+        let filteredOnlineIDs = onlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
+        softwareBrightness.pruneDisconnected(onlineIDs: Set(filteredOnlineIDs))
         self.ddcServices = services
 
         let existingByID = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
         var nextDisplays: [ManagedDisplay] = []
 
-        for id in onlineIDs {
+        for id in filteredOnlineIDs {
             let isBuiltin = CGDisplayIsBuiltin(id) != 0
             let existing = existingByID[id]
             let persistenceKey = displayPersistenceKey(for: id)
@@ -255,7 +264,8 @@ final class DisplayManager: ObservableObject {
             let name = screenName ?? existing?.name ?? displayNames[id] ?? (isBuiltin ? "Built-in Display" : "External Display")
 
             var hiDPIState: HiDPIState
-            if let probe = probes[id],
+            if !isVirtualMirrored,
+               let probe = probes[id],
                let seeded = hiDPIController.seedProbeIfCurrent(probe, for: id, generation: generation) {
                 hiDPIState = seeded
             } else {

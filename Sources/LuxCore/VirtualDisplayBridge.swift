@@ -4,7 +4,7 @@ import ObjectiveC
 
 /// Safe, dynamic Objective-C runtime bridge to macOS's private `CGVirtualDisplay` API.
 /// Fails gracefully (returns `isAvailable == false`) if Apple removes or renames any private class/selector.
-enum VirtualDisplayBridge {
+public enum VirtualDisplayBridge {
     private static let descriptorClass: AnyClass? = NSClassFromString("CGVirtualDisplayDescriptor")
     private static let modeClass: AnyClass? = NSClassFromString("CGVirtualDisplayMode")
     private static let settingsClass: AnyClass? = NSClassFromString("CGVirtualDisplaySettings")
@@ -47,7 +47,7 @@ enum VirtualDisplayBridge {
     private typealias GetUInt32Fn = @convention(c) (AnyObject, Selector) -> UInt32
 
     /// Returns `true` only when every private `CGVirtualDisplay*` class and required selector is present.
-    static let isAvailable: Bool = {
+    public static let isAvailable: Bool = {
         guard let descCls = descriptorClass,
               let modeCls = modeClass,
               let settingsCls = settingsClass,
@@ -80,36 +80,42 @@ enum VirtualDisplayBridge {
     /// Mode passed to `CGVirtualDisplayMode`. `width`/`height` are the logical point
     /// dimensions; with `hiDPI` enabled macOS also synthesizes the 2x backing mode up to
     /// the descriptor's `maxPixelsWide`/`maxPixelsHigh` limits.
-    struct ModeSpec: Equatable {
-        let width: UInt32
-        let height: UInt32
-        let refreshRate: Double
+    public struct ModeSpec: Equatable, Sendable {
+        public let width: UInt32
+        public let height: UInt32
+        public let refreshRate: Double
+
+        public init(width: UInt32, height: UInt32, refreshRate: Double) {
+            self.width = width
+            self.height = height
+            self.refreshRate = refreshRate
+        }
     }
 
     /// Owns an active `CGVirtualDisplay` instance. Dropping or calling `invalidate()` tears it down.
     @MainActor
-    final class Handle {
+    public final class Handle {
         private var displayObject: AnyObject?
-        let displayID: CGDirectDisplayID
+        public let displayID: CGDirectDisplayID
 
         fileprivate init(displayObject: AnyObject, displayID: CGDirectDisplayID) {
             self.displayObject = displayObject
             self.displayID = displayID
         }
 
-        func applyModes(_ modes: [ModeSpec], hiDPI: Bool = true) -> Bool {
+        public func applyModes(_ modes: [ModeSpec], hiDPI: Bool = true) -> Bool {
             guard let displayObject else { return false }
             return VirtualDisplayBridge.applySettings(to: displayObject, modes: modes, hiDPI: hiDPI)
         }
 
-        func invalidate() {
+        public func invalidate() {
             displayObject = nil
         }
     }
 
     /// Creates and configures a HiDPI `CGVirtualDisplay` with the given backing pixel limits and modes.
     @MainActor
-    static func createDisplay(
+    public static func createDisplay(
         name: String,
         maxPixelsWide: UInt32,
         maxPixelsHigh: UInt32,

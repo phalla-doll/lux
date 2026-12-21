@@ -29,13 +29,20 @@ struct LuxEntry {
             fputs("Failed to query displays\n", stderr)
             exit(1)
         }
-        let onlineIDs = Array(ids.prefix(Int(count)))
-        let ddcServices = DDCService.discoverExternalServices(for: onlineIDs)
+        let rawOnlineIDs = Array(ids.prefix(Int(count)))
         let hiDPIController = HiDPIController()
+        hiDPIController.syncWithHelperSync()
+        let onlineIDs = rawOnlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
+        let ddcServices = DDCService.discoverExternalServices(for: onlineIDs)
 
         print("Lux Diagnostic Check — \(onlineIDs.count) display(s) online")
         print("Accessibility trusted: \(AXIsProcessTrusted())")
         print("Virtual HiDPI API available: \(VirtualDisplayBridge.isAvailable)")
+        if let helperPID = hiDPIController.activeHelperPID {
+            print("Virtual HiDPI helper: running (pid=\(helperPID), \(hiDPIController.activeVirtualSessionCount) active session(s))")
+        } else {
+            print("Virtual HiDPI helper: not running")
+        }
 
         for id in onlineIDs {
             let builtin = CGDisplayIsBuiltin(id) != 0
@@ -79,17 +86,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var keyTap: BrightnessKeyTap?
     private var globalClickMonitor: Any?
     private var signalHandler: TerminationSignalHandler?
+    private var appInstanceLock: ProcessFileLock?
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Ensure only a single instance of Lux runs at a time
-        if let bundleID = Bundle.main.bundleIdentifier {
-            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            if running.count > 1 {
-                NSApp.terminate(nil)
-                return
-            }
+        // Ensure only a single GUI instance of Lux runs at a time, independent of any
+        // standalone `LuxHiDPIHelper` background process.
+        guard let lock = ProcessFileLock(path: VirtualHiDPIPaths.appLockPath) else {
+            NSApp.terminate(nil)
+            return
         }
+        self.appInstanceLock = lock
 
         let manager = DisplayManager()
         let tap = BrightnessKeyTap { [weak manager] direction, fine in
@@ -103,11 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         manager.start()
 
         // Route SIGTERM/SIGINT/SIGHUP (`kill`, `killall`, Ctrl-C from a terminal) through the
-        // normal quit path so `applicationWillTerminate` cleanup (virtual HiDPI un-mirror and
-        // software gamma restore) still runs instead of the default immediate termination.
+        // normal quit path so `applicationWillTerminate` cleanup (software gamma restore and
+        // observer teardown) runs cleanly while leaving helper-owned Virtual HiDPI intact.
         signalHandler = TerminationSignalHandler(queue: .main) { [weak self] in
-            guard let self, !self.isTerminating else { return }
-            NSApp.terminate(nil)
+            MainActor.assumeIsolated {
+                guard let self, !self.isTerminating else { return }
+                NSApp.terminate(nil)
+            }
         }
     }
 
@@ -119,6 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removeGlobalClickMonitor()
         keyTap?.shutdown()
         displayManager?.shutdown()
+        appInstanceLock?.release()
+        appInstanceLock = nil
     }
 
     private func setupMenuBar(manager: DisplayManager, keyTap: BrightnessKeyTap) {
@@ -184,37 +195,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
             globalClickMonitor = nil
-        }
-    }
-}
-
-/// Delivers termination signals (`SIGTERM`, `SIGINT`, `SIGHUP`) to a handler on the given queue,
-/// where the default disposition would otherwise kill the process immediately and skip
-/// `applicationWillTerminate`. `SIGKILL` is uncatchable by design; Lux-owned virtual displays
-/// are reclaimed by the OS with the process, and session-scoped display configuration reverts
-/// on logout/reboot, so that path self-heals without handling.
-final class TerminationSignalHandler {
-    private static let handledSignals = [SIGTERM, SIGINT, SIGHUP]
-    private var sources: [DispatchSourceSignal] = []
-
-    init(queue: DispatchQueue, onTerminate: @escaping () -> Void) {
-        for sig in Self.handledSignals {
-            // Dispatch signal sources only fire while the signal disposition is SIG_IGN.
-            signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-            source.setEventHandler(handler: onTerminate)
-            source.resume()
-            sources.append(source)
-        }
-    }
-
-    func cancel() {
-        for source in sources {
-            source.cancel()
-        }
-        sources.removeAll()
-        for sig in Self.handledSignals {
-            signal(sig, SIG_DFL)
         }
     }
 }
