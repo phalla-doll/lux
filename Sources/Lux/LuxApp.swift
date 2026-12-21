@@ -78,6 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var displayManager: DisplayManager?
     private var keyTap: BrightnessKeyTap?
     private var globalClickMonitor: Any?
+    private var signalHandler: TerminationSignalHandler?
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure only a single instance of Lux runs at a time
@@ -99,9 +101,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         setupMenuBar(manager: manager, keyTap: tap)
         manager.start()
+
+        // Route SIGTERM/SIGINT/SIGHUP (`kill`, `killall`, Ctrl-C from a terminal) through the
+        // normal quit path so `applicationWillTerminate` cleanup (virtual HiDPI un-mirror and
+        // software gamma restore) still runs instead of the default immediate termination.
+        signalHandler = TerminationSignalHandler(queue: .main) { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            NSApp.terminate(nil)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !isTerminating else { return }
+        isTerminating = true
+        signalHandler?.cancel()
+        signalHandler = nil
         removeGlobalClickMonitor()
         keyTap?.shutdown()
         displayManager?.shutdown()
