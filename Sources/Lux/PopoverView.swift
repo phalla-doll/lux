@@ -700,11 +700,6 @@ private struct ArrangementGlyph: View {
                                       width: externalSize.width, height: externalSize.height)
                 mainRect = CGRect(x: originX + (totalWidth - mainSize.width) / 2, y: originY + externalSize.height + gap,
                                   width: mainSize.width, height: mainSize.height)
-            case .below:
-                mainRect = CGRect(x: originX + (totalWidth - mainSize.width) / 2, y: originY,
-                                  width: mainSize.width, height: mainSize.height)
-                externalRect = CGRect(x: originX + (totalWidth - externalSize.width) / 2, y: originY + mainSize.height + gap,
-                                      width: externalSize.width, height: externalSize.height)
             }
 
             context.stroke(

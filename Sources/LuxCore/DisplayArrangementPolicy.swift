@@ -5,7 +5,6 @@ public enum DisplayPlacement: String, CaseIterable, Identifiable, Sendable {
     case left
     case right
     case above
-    case below
 
     public var id: String { rawValue }
 
@@ -14,7 +13,6 @@ public enum DisplayPlacement: String, CaseIterable, Identifiable, Sendable {
         case .left: return "Left"
         case .right: return "Right"
         case .above: return "Above"
-        case .below: return "Below"
         }
     }
 }
@@ -56,7 +54,7 @@ public enum DisplayArrangementPolicy {
     /// chained in order without overlapping each other.
     ///
     /// - Left/right placements align the external display's top edge with the built-in's top edge.
-    /// - Above/below placements center the external display horizontally under/over the built-in.
+    /// - Above placement centers the external display horizontally over the built-in.
     /// - The built-in display itself is never included in the result (it stays anchored in place).
     public static func targetOrigins(
         builtin: DisplayArrangementFrame,
@@ -96,16 +94,6 @@ public enum DisplayArrangementPolicy {
                     x: Int32(centeredX(container: builtin, item: external)),
                     y: Int32(cursorY)
                 ))
-            }
-        case .below:
-            var cursorY = builtin.y + builtin.height
-            for external in externals {
-                targets.append(DisplayOriginTarget(
-                    key: external.key,
-                    x: Int32(centeredX(container: builtin, item: external)),
-                    y: Int32(cursorY)
-                ))
-                cursorY += external.height
             }
         }
         return targets

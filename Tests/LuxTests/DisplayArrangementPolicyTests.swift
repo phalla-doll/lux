@@ -41,15 +41,9 @@ struct DisplayArrangementPolicyTests {
         #expect(targets == [DisplayOriginTarget(key: "external", x: -1920, y: 0)])
     }
 
-    @Test("Below placement centers the external display under the built-in")
-    func belowPlacement() {
-        let targets = DisplayArrangementPolicy.targetOrigins(
-            builtin: Self.builtin,
-            externals: [Self.external],
-            placement: .below
-        )
-        // (1800 - 1920) / 2 = -60; top edge = 1169 (Quartz y grows downward).
-        #expect(targets == [DisplayOriginTarget(key: "external", x: -60, y: 1169)])
+    @Test("Only left, right, and above placements are offered")
+    func availablePlacements() {
+        #expect(DisplayPlacement.allCases == [.left, .right, .above])
     }
 
     @Test("Above placement centers the external display above the built-in")
@@ -97,14 +91,14 @@ struct DisplayArrangementPolicyTests {
             DisplayOriginTarget(key: "second", x: -3360, y: 0)
         ])
 
-        let belowTargets = DisplayArrangementPolicy.targetOrigins(
+        let aboveTargets = DisplayArrangementPolicy.targetOrigins(
             builtin: Self.builtin,
             externals: [Self.external, second],
-            placement: .below
+            placement: .above
         )
-        #expect(belowTargets == [
-            DisplayOriginTarget(key: "external", x: -60, y: 1169),
-            DisplayOriginTarget(key: "second", x: 180, y: 2249)
+        #expect(aboveTargets == [
+            DisplayOriginTarget(key: "external", x: -60, y: -1080),
+            DisplayOriginTarget(key: "second", x: 180, y: -1980)
         ])
     }
 
@@ -115,9 +109,9 @@ struct DisplayArrangementPolicyTests {
         let targets = DisplayArrangementPolicy.targetOrigins(
             builtin: builtin,
             externals: [external],
-            placement: .below
+            placement: .above
         )
-        #expect(targets == [DisplayOriginTarget(key: "external", x: 401, y: 1000)])
+        #expect(targets == [DisplayOriginTarget(key: "external", x: 401, y: -500)])
     }
 
     @Test("Rotated external panel uses its rotated bounds footprint")
@@ -154,12 +148,6 @@ struct DisplayArrangementPolicyTests {
             externals: [leftExternal]
         ) == .left)
 
-        let belowExternal = DisplayArrangementFrame(key: "external", x: -60, y: 1169, width: 1920, height: 1080)
-        #expect(DisplayArrangementPolicy.currentPlacement(
-            builtin: Self.builtin,
-            externals: [belowExternal]
-        ) == .below)
-
         let aboveExternal = DisplayArrangementFrame(key: "external", x: -60, y: -1080, width: 1920, height: 1080)
         #expect(DisplayArrangementPolicy.currentPlacement(
             builtin: Self.builtin,
@@ -176,8 +164,8 @@ struct DisplayArrangementPolicyTests {
             externals: [offsetExternal]
         ) == nil)
 
-        // Diagonal placement between right and below.
-        let diagonalExternal = DisplayArrangementFrame(key: "external", x: 1800, y: 1169, width: 1920, height: 1080)
+        // Diagonal placement between right and above.
+        let diagonalExternal = DisplayArrangementFrame(key: "external", x: 1800, y: -1080, width: 1920, height: 1080)
         #expect(DisplayArrangementPolicy.currentPlacement(
             builtin: Self.builtin,
             externals: [diagonalExternal]
