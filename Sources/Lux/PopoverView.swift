@@ -50,6 +50,10 @@ struct PopoverView: View {
                 }
             }
 
+            if displayManager.canArrangeDisplays {
+                arrangementRow
+            }
+
             Divider()
                 .opacity(0.7)
 
@@ -140,6 +144,27 @@ struct PopoverView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
         )
+    }
+
+    private var arrangementRow: some View {
+        HStack(spacing: 6) {
+            Text("Arrange")
+                .font(.system(size: 12))
+                .foregroundStyle(.primary.opacity(0.9))
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                ForEach(DisplayPlacement.allCases) { placement in
+                    ArrangementButton(
+                        placement: placement,
+                        isSelected: displayManager.currentArrangementPlacement == placement,
+                        action: { displayManager.arrangeDisplays(placement) }
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 2)
     }
 
     private var settingsSection: some View {
@@ -612,5 +637,86 @@ private final class HiDPIMenuCoordinator: NSObject {
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {
         actions[sender.tag]?()
+    }
+}
+
+private struct ArrangementButton: View {
+    let placement: DisplayPlacement
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            ArrangementGlyph(placement: placement)
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .frame(width: 30, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(isSelected ? 0.14 : (isHovered ? 0.08 : 0)))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(isSelected ? 0.16 : 0), lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("Place external display \(placement.displayName.lowercased()) of built-in")
+        .accessibilityLabel("Arrange external display \(placement.displayName.lowercased())")
+    }
+}
+
+private struct ArrangementGlyph: View {
+    let placement: DisplayPlacement
+
+    var body: some View {
+        Canvas { context, size in
+            let mainSize = CGSize(width: 9, height: 6.5)
+            let externalSize = CGSize(width: 7.5, height: 5.5)
+            let gap: CGFloat = 1
+            let isHorizontal = placement == .left || placement == .right
+            let totalWidth = isHorizontal ? externalSize.width + gap + mainSize.width : max(mainSize.width, externalSize.width)
+            let totalHeight = isHorizontal ? mainSize.height : externalSize.height + gap + mainSize.height
+            let originX = (size.width - totalWidth) / 2
+            let originY = (size.height - totalHeight) / 2
+
+            let mainRect: CGRect
+            let externalRect: CGRect
+            switch placement {
+            case .left:
+                externalRect = CGRect(x: originX, y: originY + (totalHeight - externalSize.height) / 2,
+                                      width: externalSize.width, height: externalSize.height)
+                mainRect = CGRect(x: originX + externalSize.width + gap, y: originY,
+                                  width: mainSize.width, height: mainSize.height)
+            case .right:
+                mainRect = CGRect(x: originX, y: originY, width: mainSize.width, height: mainSize.height)
+                externalRect = CGRect(x: originX + mainSize.width + gap, y: originY + (totalHeight - externalSize.height) / 2,
+                                      width: externalSize.width, height: externalSize.height)
+            case .above:
+                externalRect = CGRect(x: originX + (totalWidth - externalSize.width) / 2, y: originY,
+                                      width: externalSize.width, height: externalSize.height)
+                mainRect = CGRect(x: originX + (totalWidth - mainSize.width) / 2, y: originY + externalSize.height + gap,
+                                  width: mainSize.width, height: mainSize.height)
+            case .below:
+                mainRect = CGRect(x: originX + (totalWidth - mainSize.width) / 2, y: originY,
+                                  width: mainSize.width, height: mainSize.height)
+                externalRect = CGRect(x: originX + (totalWidth - externalSize.width) / 2, y: originY + mainSize.height + gap,
+                                      width: externalSize.width, height: externalSize.height)
+            }
+
+            context.stroke(
+                Path(roundedRect: mainRect, cornerRadius: 1.5),
+                with: .foreground,
+                lineWidth: 1.2
+            )
+            context.fill(
+                Path(roundedRect: externalRect, cornerRadius: 1.5),
+                with: .foreground
+            )
+        }
+        .frame(width: 24, height: 18)
     }
 }

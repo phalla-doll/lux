@@ -44,6 +44,7 @@ final class DisplayManager: ObservableObject {
     @Published private(set) var displays: [ManagedDisplay] = []
     @Published private(set) var activeDisplayID: CGDirectDisplayID?
     @Published private(set) var builtinAutoBrightnessEnabled: Bool = true
+    @Published private(set) var currentArrangementPlacement: DisplayPlacement?
     @Published var activeMode: ActiveMonitorMode {
         didSet {
             UserDefaults.standard.set(activeMode.rawValue, forKey: Self.modeDefaultsKey)
@@ -60,6 +61,10 @@ final class DisplayManager: ObservableObject {
 
     var hasExternalDisplays: Bool {
         displays.contains { !$0.isBuiltin }
+    }
+
+    var canArrangeDisplays: Bool {
+        displays.contains { $0.isBuiltin } && displays.contains { !$0.isBuiltin }
     }
 
     var isBuiltinDisplayAvailableForSync: Bool {
@@ -291,6 +296,7 @@ final class DisplayManager: ObservableObject {
         }
 
         self.displays = nextDisplays
+        refreshArrangementPlacement()
         for display in nextDisplays where !display.isBuiltin && (display.isSoftwareControlled || syncExternalAutoBrightness) {
             softwareBrightness.reapplyIfActive(for: display.id)
         }
@@ -434,6 +440,45 @@ final class DisplayManager: ObservableObject {
         }
         if changed {
             displays = updatedDisplays
+        }
+    }
+
+    // MARK: - Display Arrangement Presets
+
+    /// Places the external displays on `placement` side of the built-in display in one click.
+    func arrangeDisplays(_ placement: DisplayPlacement) {
+        let targets = arrangementTargets()
+        guard targets.contains(where: \.isBuiltin), targets.contains(where: { !$0.isBuiltin }) else {
+            return
+        }
+        suppressReconfigUntil = Date().addingTimeInterval(3.0)
+        let didChange = DisplayArrangementController.apply(placement: placement, displays: targets)
+        guard didChange else {
+            refreshArrangementPlacement()
+            return
+        }
+        suppressReconfigUntil = Date().addingTimeInterval(2.0)
+        refreshArrangementPlacement()
+        scheduleDelayedRefresh(delay: 0.25)
+    }
+
+    private func arrangementTargets() -> [DisplayArrangementController.Display] {
+        displays.map { display in
+            // Route through the virtual mirror master while Virtual HiDPI is active: moving the
+            // mirrored physical panel directly would tear it out of its mirror set.
+            let effectiveID = hiDPIController.screenDisplayID(for: display.id)
+            return DisplayArrangementController.Display(
+                key: String(effectiveID),
+                displayID: effectiveID,
+                isBuiltin: display.isBuiltin
+            )
+        }
+    }
+
+    private func refreshArrangementPlacement() {
+        let placement = DisplayArrangementController.currentPlacement(displays: arrangementTargets())
+        if currentArrangementPlacement != placement {
+            currentArrangementPlacement = placement
         }
     }
 
@@ -999,6 +1044,7 @@ final class DisplayManager: ObservableObject {
                 if Date() < self.suppressReconfigUntil && !self.physicalDisplaySetChanged() {
                     self.refreshHiDPIStates(force: true)
                     self.refreshActiveDisplay()
+                    self.refreshArrangementPlacement()
                 } else {
                     self.refreshDisplays(reuseExistingDDC: false)
                 }
