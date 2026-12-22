@@ -3,7 +3,8 @@ import Foundation
 import LuxCore
 
 /// Owns active `CGVirtualDisplay` instances inside `LuxHiDPIHelper` and handles mirror setup,
-/// in-place mode switching, un-mirroring, and clean teardown.
+/// in-place mode switching, un-mirroring, and clean teardown. Sessions of unplugged monitors are
+/// parked and rebuilt when the same monitor reconnects.
 @MainActor
 final class VirtualHiDPISessionManager {
     nonisolated(unsafe) private static let modeCopyOptions: CFDictionary = [
@@ -17,6 +18,7 @@ final class VirtualHiDPISessionManager {
         let presets: [HiDPIResolutionOption]
         var activeOption: HiDPIResolutionOption
         let persistenceKey: String
+        let displayName: String
     }
 
     private var sessionsByPhysical: [CGDirectDisplayID: VirtualMirrorSession] = [:]
@@ -24,12 +26,18 @@ final class VirtualHiDPISessionManager {
     private var retiredVirtualDisplayIDs: Set<CGDirectDisplayID> = []
     private var virtualOperationsInFlight: Set<CGDirectDisplayID> = []
     private var nextVirtualSerial: UInt32 = 1
+    private var parkedSessions = VirtualHiDPIParkedSessions()
+    /// Displays that CoreGraphics reported as added or removed since the last reconcile.
+    private var recentlyAddedIDs: Set<CGDirectDisplayID> = []
+    private var recentlyRemovedIDs: Set<CGDirectDisplayID> = []
 
-    /// Invoked whenever the number of active sessions changes (enable, disable, prune, or OS termination).
-    var onSessionCountChanged: ((Int) -> Void)?
+    /// Invoked whenever the set of active or parked sessions changes.
+    var onSessionsChanged: (() -> Void)?
 
-    var activeSessionCount: Int {
-        sessionsByPhysical.count
+    /// `true` while the helper must keep running: a session is active, or a parked session waits
+    /// for its monitor to reconnect.
+    var hasRetainedSessions: Bool {
+        !sessionsByPhysical.isEmpty || !parkedSessions.isEmpty
     }
 
     func statusSnapshot() -> VirtualHiDPIHelperStatus {
@@ -63,7 +71,9 @@ final class VirtualHiDPISessionManager {
         persistenceKey: String
     ) async -> Bool {
         guard CGDisplayIsBuiltin(physicalID) == 0 else { return false }
-        guard !virtualOperationsInFlight.contains(physicalID) else { return false }
+        // After a hotplug, Lux and the helper can both restore the same monitor. The second caller
+        // waits, then takes the fast path below.
+        guard await waitForOperation(on: physicalID, timeout: 6.0) else { return false }
         virtualOperationsInFlight.insert(physicalID)
         defer { virtualOperationsInFlight.remove(physicalID) }
 
@@ -133,7 +143,12 @@ final class VirtualHiDPISessionManager {
             onTermination: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if self.sessionsByPhysical[physicalID]?.serial == serial {
+                    guard self.sessionsByPhysical[physicalID]?.serial == serial else { return }
+                    let online = Set(Self.onlineDisplayIDs())
+                    if !self.virtualOperationsInFlight.contains(physicalID),
+                       !online.contains(physicalID) || self.recentlyRemovedIDs.contains(physicalID) {
+                        self.parkSession(for: physicalID, onlineIDs: online)
+                    } else {
                         self.teardownSessionSync(for: physicalID, unmirrorFirst: false)
                     }
                 }
@@ -149,10 +164,11 @@ final class VirtualHiDPISessionManager {
             handle: handle,
             presets: presets,
             activeOption: option,
-            persistenceKey: persistenceKey
+            persistenceKey: persistenceKey,
+            displayName: displayName
         )
         physicalByVirtual[virtualID] = physicalID
-        onSessionCountChanged?(sessionsByPhysical.count)
+        onSessionsChanged?()
 
         guard await waitUntilVirtualDisplayReady(virtualID, option: option, timeout: 2.0) else {
             teardownSessionSync(for: physicalID, unmirrorFirst: false)
@@ -196,6 +212,7 @@ final class VirtualHiDPISessionManager {
             return false
         }
 
+        parkedSessions.remove(for: .init(displayID: physicalID, persistenceKey: persistenceKey))
         return true
     }
 
@@ -203,9 +220,9 @@ final class VirtualHiDPISessionManager {
     /// (which holds Accessibility permission) can relocate windows from the virtual display back
     /// onto `physicalID` before calling `disable(for:)`.
     @discardableResult
-    func unmirror(for physicalID: CGDirectDisplayID) -> Bool {
-        guard sessionsByPhysical[physicalID] != nil,
-              !virtualOperationsInFlight.contains(physicalID) else {
+    func unmirror(for physicalID: CGDirectDisplayID) async -> Bool {
+        guard await waitForOperation(on: physicalID, timeout: 3.0),
+              sessionsByPhysical[physicalID] != nil else {
             return false
         }
         var config: CGDisplayConfigRef?
@@ -220,22 +237,115 @@ final class VirtualHiDPISessionManager {
     }
 
     @discardableResult
-    func disable(for physicalID: CGDirectDisplayID) -> Bool {
-        guard !virtualOperationsInFlight.contains(physicalID),
-              sessionsByPhysical[physicalID] != nil else {
-            return false
+    func disable(for physicalID: CGDirectDisplayID) async -> Bool {
+        guard await waitForOperation(on: physicalID, timeout: 3.0) else { return false }
+        guard sessionsByPhysical[physicalID] != nil else {
+            let removed = parkedSessions.remove(
+                for: .init(displayID: physicalID, persistenceKey: Self.persistenceKey(for: physicalID))
+            )
+            if removed { onSessionsChanged?() }
+            return removed
         }
         teardownSessionSync(for: physicalID, unmirrorFirst: true)
         return true
     }
 
+    // MARK: - Unplug and Reconnect
+
+    /// Records hotplug events, so a monitor that reconnects before the next reconcile is detected.
+    func noteDisplayChange(_ displayID: CGDirectDisplayID, added: Bool, removed: Bool) {
+        if added { recentlyAddedIDs.insert(displayID) }
+        if removed { recentlyRemovedIDs.insert(displayID) }
+    }
+
+    /// Parks sessions of unplugged monitors, then restores sessions of reconnected monitors.
+    /// Returns `true` if a restore failed and the caller must try again.
+    func reconcile() async -> Bool {
+        let online = Set(Self.onlineDisplayIDs())
+        pruneDisconnected(onlineIDs: online)
+        for physicalID in recentlyRemovedIDs {
+            // Unplugged and reconnected between two reconciles: the display ID is online again,
+            // but the mirror can be lost or the ID can belong to a different monitor.
+            guard let session = sessionsByPhysical[physicalID],
+                  !virtualOperationsInFlight.contains(physicalID),
+                  CGDisplayMirrorsDisplay(physicalID) != session.handle.displayID
+                    || Self.persistenceKey(for: physicalID) != session.persistenceKey else { continue }
+            parkSession(for: physicalID, onlineIDs: online)
+        }
+        recentlyAddedIDs.removeAll()
+        recentlyRemovedIDs.removeAll()
+
+        guard !parkedSessions.isEmpty else { return false }
+        parkedSessions.updateOnlineDisplays(online)
+        let candidates = online.sorted().filter(isRestoreCandidate).map {
+            VirtualHiDPIParkedSessions.Candidate(displayID: $0, persistenceKey: Self.persistenceKey(for: $0))
+        }
+        var needsRetry = false
+        for match in parkedSessions.matches(for: candidates) {
+            let session = match.session
+            let restored = await enable(
+                option: session.option,
+                presets: session.presets,
+                for: match.displayID,
+                displayName: session.displayName,
+                persistenceKey: session.persistenceKey
+            )
+            if !restored, parkedSessions.recordFailure(
+                for: .init(displayID: match.displayID, persistenceKey: session.persistenceKey)
+            ) {
+                needsRetry = true
+            }
+        }
+        return needsRetry
+    }
+
+    private func isRestoreCandidate(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsBuiltin(displayID) == 0
+            && sessionsByPhysical[displayID] == nil
+            && physicalByVirtual[displayID] == nil
+            && !retiredVirtualDisplayIDs.contains(displayID)
+            && CGDisplayIsInMirrorSet(displayID) == 0
+            && CGDisplayRotation(displayID) == 0
+    }
+
+    /// Must build the same key as `DisplayManager.displayPersistenceKey(for:)` in Lux.
+    private static func persistenceKey(for displayID: CGDirectDisplayID) -> String {
+        AutoBrightnessPolicy.displayPersistenceKey(
+            vendor: CGDisplayVendorNumber(displayID),
+            model: CGDisplayModelNumber(displayID),
+            serial: CGDisplaySerialNumber(displayID),
+            fallbackID: displayID
+        )
+    }
+
+    private func parkSession(for physicalID: CGDirectDisplayID, onlineIDs: Set<CGDirectDisplayID>) {
+        guard let session = sessionsByPhysical[physicalID] else { return }
+        let stayedOnline = onlineIDs
+            .subtracting(recentlyAddedIDs)
+            .subtracting(recentlyRemovedIDs)
+            .subtracting([physicalID])
+        parkedSessions.park(
+            VirtualHiDPIParkedSession(
+                persistenceKey: session.persistenceKey,
+                displayName: session.displayName,
+                option: session.activeOption,
+                presets: session.presets
+            ),
+            excluding: stayedOnline
+        )
+        teardownSessionSync(for: physicalID, unmirrorFirst: false)
+    }
+
     @discardableResult
     func pruneDisconnected(onlineIDs: Set<CGDirectDisplayID>) -> Bool {
         retiredVirtualDisplayIDs.formIntersection(onlineIDs)
-        let stalePhysicalIDs = sessionsByPhysical.keys.filter { !onlineIDs.contains($0) }
+        // Skip monitors with an enable in progress: that call tears its session down on failure.
+        let stalePhysicalIDs = sessionsByPhysical.keys.filter {
+            !onlineIDs.contains($0) && !virtualOperationsInFlight.contains($0)
+        }
         guard !stalePhysicalIDs.isEmpty else { return false }
         for physicalID in stalePhysicalIDs {
-            teardownSessionSync(for: physicalID, unmirrorFirst: false)
+            parkSession(for: physicalID, onlineIDs: onlineIDs)
         }
         return true
     }
@@ -264,7 +374,16 @@ final class VirtualHiDPISessionManager {
             }
         }
         session.handle.invalidate()
-        onSessionCountChanged?(sessionsByPhysical.count)
+        onSessionsChanged?()
+    }
+
+    private func waitForOperation(on physicalID: CGDirectDisplayID, timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while virtualOperationsInFlight.contains(physicalID) {
+            guard Date() < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
     }
 
     private func waitUntilVirtualDisplayReady(

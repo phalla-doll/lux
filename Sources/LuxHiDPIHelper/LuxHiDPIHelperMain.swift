@@ -14,7 +14,8 @@ struct LuxHiDPIHelperEntry {
 }
 
 /// Standalone headless helper (`LuxHiDPIHelper`) that owns `CGVirtualDisplay` sessions so
-/// Virtual HiDPI remains active after the Lux menu bar app quits. Lives at
+/// Virtual HiDPI remains active after the Lux menu bar app quits, and is restored when an
+/// unplugged monitor reconnects. Lives at
 /// `Lux.app/Contents/Helpers/LuxHiDPIHelper` (outside `Contents/MacOS/Lux`) so LaunchServices
 /// never mistakes it for the `com.phalla.lux` GUI app when relaunching Lux.
 @MainActor
@@ -26,10 +27,11 @@ final class VirtualHiDPIHelperServer {
     private var acceptSource: DispatchSourceRead?
     private var signalHandler: TerminationSignalHandler?
     private var idleExitWorkItem: DispatchWorkItem?
-    private var reconfigPruneWorkItem: DispatchWorkItem?
+    private var reconcileWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isSystemSleeping = false
     private var inFlightRequests = 0
+    private var isReconciling = false
     private var isShuttingDown = false
 
     static func run() -> Never {
@@ -101,9 +103,9 @@ final class VirtualHiDPIHelperServer {
 
         serverFD = fd
 
-        sessionManager.onSessionCountChanged = { [weak self] count in
+        sessionManager.onSessionsChanged = { [weak self] in
             guard let self else { return }
-            if count > 0 {
+            if self.sessionManager.hasRetainedSessions {
                 self.cancelIdleExit()
             } else {
                 self.scheduleIdleExit(after: 1.5)
@@ -132,8 +134,8 @@ final class VirtualHiDPIHelperServer {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.isSystemSleeping = true
-                    self?.reconfigPruneWorkItem?.cancel()
-                    self?.reconfigPruneWorkItem = nil
+                    self?.reconcileWorkItem?.cancel()
+                    self?.reconcileWorkItem = nil
                 }
             }
             workspaceObservers.append(token)
@@ -142,7 +144,7 @@ final class VirtualHiDPIHelperServer {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.isSystemSleeping = false
-                    self?.scheduleReconfigPrune(delay: 3.0)
+                    self?.scheduleReconcile(delay: 3.0)
                 }
             }
             workspaceObservers.append(token)
@@ -230,7 +232,7 @@ final class VirtualHiDPIHelperServer {
         }
         defer {
             inFlightRequests -= 1
-            if !isShuttingDown, !isStatusQuery, inFlightRequests == 0, sessionManager.activeSessionCount == 0 {
+            if !isShuttingDown, !isStatusQuery, inFlightRequests == 0, !sessionManager.hasRetainedSessions {
                 scheduleIdleExit(after: 1.5)
             }
         }
@@ -255,7 +257,7 @@ final class VirtualHiDPIHelperServer {
             )
 
         case .unmirror(let physicalID):
-            let ok = sessionManager.unmirror(for: physicalID)
+            let ok = await sessionManager.unmirror(for: physicalID)
             let snapshot = sessionManager.statusSnapshot()
             sendResponseAndClose(
                 .mutation(success: ok, status: snapshot, error: ok ? nil : "unmirror_failed"),
@@ -263,7 +265,7 @@ final class VirtualHiDPIHelperServer {
             )
 
         case .disable(let physicalID):
-            let ok = sessionManager.disable(for: physicalID)
+            let ok = await sessionManager.disable(for: physicalID)
             let snapshot = sessionManager.statusSnapshot()
             sendResponseAndClose(
                 .mutation(success: ok, status: snapshot, error: ok ? nil : "not_active"),
@@ -272,6 +274,8 @@ final class VirtualHiDPIHelperServer {
 
         case .pruneDisconnected(let onlineIDs):
             _ = sessionManager.pruneDisconnected(onlineIDs: Set(onlineIDs))
+            // The monitor can already be online again if the caller's display list was old.
+            scheduleReconcile()
             let snapshot = sessionManager.statusSnapshot()
             sendResponseAndClose(.mutation(success: true, status: snapshot, error: nil), clientFD: clientFD)
 
@@ -296,22 +300,40 @@ final class VirtualHiDPIHelperServer {
         }
     }
 
-    fileprivate func scheduleReconfigPrune(delay: TimeInterval = 2.0) {
+    fileprivate func handleDisplayChange(_ display: CGDirectDisplayID, _ flags: CGDisplayChangeSummaryFlags) {
+        sessionManager.noteDisplayChange(
+            display,
+            added: flags.contains(.addFlag),
+            removed: flags.contains(.removeFlag)
+        )
+        scheduleReconcile()
+    }
+
+    fileprivate func scheduleReconcile(delay: TimeInterval = 2.0) {
         guard !isShuttingDown, !isSystemSleeping else { return }
-        reconfigPruneWorkItem?.cancel()
+        reconcileWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, !self.isShuttingDown, !self.isSystemSleeping else { return }
-                self.reconfigPruneWorkItem = nil
-                guard self.inFlightRequests == 0 else { return }
-                let online = Set(VirtualHiDPISessionManager.onlineDisplayIDs())
-                _ = self.sessionManager.pruneDisconnected(onlineIDs: online)
-                if self.sessionManager.activeSessionCount == 0 {
-                    self.scheduleIdleExit(after: 1.5)
+                self.reconcileWorkItem = nil
+                guard self.inFlightRequests == 0, !self.isReconciling else {
+                    self.scheduleReconcile()
+                    return
+                }
+                self.isReconciling = true
+                Task { @MainActor in
+                    let needsRetry = await self.sessionManager.reconcile()
+                    self.isReconciling = false
+                    if needsRetry {
+                        self.scheduleReconcile()
+                    }
+                    if !self.sessionManager.hasRetainedSessions {
+                        self.scheduleIdleExit(after: 1.5)
+                    }
                 }
             }
         }
-        reconfigPruneWorkItem = work
+        reconcileWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -322,7 +344,7 @@ final class VirtualHiDPIHelperServer {
             MainActor.assumeIsolated {
                 guard let self, !self.isShuttingDown else { return }
                 self.idleExitWorkItem = nil
-                if self.inFlightRequests == 0, self.sessionManager.activeSessionCount == 0 {
+                if self.inFlightRequests == 0, !self.sessionManager.hasRetainedSessions {
                     self.shutdownAndExit()
                 }
             }
@@ -340,8 +362,8 @@ final class VirtualHiDPIHelperServer {
         guard !isShuttingDown else { return }
         isShuttingDown = true
         cancelIdleExit()
-        reconfigPruneWorkItem?.cancel()
-        reconfigPruneWorkItem = nil
+        reconcileWorkItem?.cancel()
+        reconcileWorkItem = nil
         signalHandler?.cancel()
         signalHandler = nil
         CGDisplayRemoveReconfigurationCallback(
@@ -370,6 +392,6 @@ private func helperDisplayReconfigurationCallback(
     guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
     let server = Unmanaged<VirtualHiDPIHelperServer>.fromOpaque(userInfo).takeUnretainedValue()
     Task { @MainActor in
-        server.scheduleReconfigPrune()
+        server.handleDisplayChange(display, flags)
     }
 }
