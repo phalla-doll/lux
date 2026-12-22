@@ -12,6 +12,10 @@
   A minimal, native macOS brightness controller for Apple Silicon Macs and external DDC/CI monitors — built as a zero-bloat alternative to heavier display utilities like BetterDisplay.
 </p>
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="Lux menu bar popover with brightness sliders for the built-in display and a DELL P2414H, display arrangement buttons, and settings" width="382" />
+</p>
+
 ## Why Lux?
 
 macOS doesn't natively support controlling hardware backlight brightness on third-party external monitors (such as Dell UltraSharp displays) using the built-in brightness keys. Lux solves this in a ~1 MB native Swift/AppKit menu bar binary with zero third-party dependencies, no Electron, and no background bloat.
