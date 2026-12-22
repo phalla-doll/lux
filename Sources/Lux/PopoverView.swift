@@ -368,7 +368,8 @@ private struct DisplayRow: View {
     }
 
     private var nameTooltip: String {
-        guard display.isSoftwareControlled, !isAutoSynced else { return display.name }
+        if isAutoSynced { return "\(display.name)\n\(autoSyncTooltip)" }
+        guard display.isSoftwareControlled else { return display.name }
         return "\(display.name)\nThis monitor does not answer over DDC/CI, so Lux dims it in software."
     }
 
@@ -400,14 +401,6 @@ private struct DisplayRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(nameTooltip)
-
-                if isAutoSynced {
-                    Text("Auto")
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize()
-                        .help(autoSyncTooltip)
-                }
 
                 Spacer(minLength: 4)
 
