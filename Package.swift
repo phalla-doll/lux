@@ -38,7 +38,7 @@ let package = Package(
         ),
         .testTarget(
             name: "LuxTests",
-            dependencies: ["LuxCore"],
+            dependencies: ["LuxCore", "Lux"],
             path: "Tests/LuxTests"
         )
     ]

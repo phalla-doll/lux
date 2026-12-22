@@ -4,143 +4,214 @@ import Foundation
 import LuxCore
 import MachO
 
+/// State of `LuxHiDPIHelper`. "Did not answer" is not "not running": a busy helper still owns its
+/// virtual displays, so callers must keep the sessions that they know.
+enum HelperQuery: Equatable, Sendable {
+    case notRunning
+    case unresponsive
+    case running(VirtualHiDPIHelperStatus)
+}
+
+struct HelperResult: Sendable {
+    let success: Bool
+    let helper: HelperQuery
+}
+
+protocol VirtualHiDPIHelperServing: Sendable {
+    /// Blocks for up to 2.5 s if the helper is busy. Never starts the helper.
+    func queryStatusBlocking() -> HelperQuery
+    func enable(
+        physicalID: CGDirectDisplayID,
+        displayName: String,
+        option: HiDPIResolutionOption,
+        presets: [HiDPIResolutionOption],
+        persistenceKey: String
+    ) async -> HelperResult
+    func unmirror(physicalID: CGDirectDisplayID) async -> HelperResult
+    func disable(physicalID: CGDirectDisplayID) async -> HelperResult
+    func pruneDisconnected(onlineIDs: [CGDirectDisplayID]) async -> HelperQuery
+    /// Blocks. Stops a helper that an older Lux version started at its previous socket path.
+    func retireLegacyHelperBlocking()
+}
+
 /// Local Unix-socket IPC client for managing the standalone `LuxHiDPIHelper` background process.
-enum VirtualHiDPIHelperClient {
-    /// Fast, non-spawning status query safe to run on a background queue.
-    /// Returns `nil` immediately if the helper socket does not exist or is not listening.
-    nonisolated static func queryStatusBlocking(timeout: TimeInterval = 0.5) -> VirtualHiDPIHelperStatus? {
-        let path = VirtualHiDPIPaths.socketPath
-        guard access(path, F_OK) == 0 else { return nil }
-        guard case .status(let status) = sendBlocking(.status, socketPath: path, timeout: timeout) else {
-            return nil
-        }
-        return status
+struct VirtualHiDPIHelperClient: VirtualHiDPIHelperServing {
+    private enum Reply {
+        case response(VirtualHiDPIResponse)
+        case notRunning
+        case unresponsive
     }
 
-    nonisolated static func sendBlocking(
-        _ request: VirtualHiDPIRequest,
-        socketPath: String = VirtualHiDPIPaths.socketPath,
-        timeout: TimeInterval = 10.0
-    ) -> VirtualHiDPIResponse? {
-        guard let payload = try? VirtualHiDPIProtocol.encodeLine(request) else { return nil }
+    var socketPath: String = VirtualHiDPIPaths.socketPath
+
+    // MARK: - Transport
+
+    private func send(_ request: VirtualHiDPIRequest, timeout: TimeInterval) -> Reply {
+        guard let payload = try? VirtualHiDPIProtocol.encodeLine(request),
+              var sa = UnixSocketIO.makeSockAddr(path: socketPath) else { return .notRunning }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return .unresponsive }
         defer { close(fd) }
 
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         UnixSocketIO.setTimeouts(fd: fd, seconds: timeout)
 
-        guard var sa = UnixSocketIO.makeSockAddr(path: socketPath) else { return nil }
-        let connectResult = withUnsafePointer(to: &sa.addr) { ptr in
+        let connected = withUnsafePointer(to: &sa.addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 connect(fd, sockPtr, sa.length)
             }
         }
-        guard connectResult == 0 else { return nil }
-        guard UnixSocketIO.writeAll(fd: fd, data: payload) else { return nil }
-        guard let line = UnixSocketIO.readLine(fd: fd) else { return nil }
-        return try? VirtualHiDPIProtocol.decodeLine(VirtualHiDPIResponse.self, from: line)
+        guard connected == 0 else {
+            return errno == ENOENT || errno == ECONNREFUSED ? .notRunning : .unresponsive
+        }
+        // The /tmp fallback path is writable by other users. Talk only to our own helper.
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == geteuid() else {
+            LuxLog.helper.error("The helper socket belongs to a different user")
+            return .notRunning
+        }
+        guard UnixSocketIO.writeAll(fd: fd, data: payload),
+              let line = UnixSocketIO.readLine(fd: fd),
+              let response = try? VirtualHiDPIProtocol.decodeLine(VirtualHiDPIResponse.self, from: line) else {
+            LuxLog.helper.error("The helper did not answer in \(timeout) s")
+            return .unresponsive
+        }
+        return .response(response)
     }
 
-    static func sendAsync(
-        _ request: VirtualHiDPIRequest,
-        timeout: TimeInterval = 10.0
-    ) async -> VirtualHiDPIResponse? {
+    private func query(timeout: TimeInterval) -> HelperQuery {
+        switch send(.status, timeout: timeout) {
+        case .response(.status(let status)): return .running(status)
+        case .response, .unresponsive: return .unresponsive
+        case .notRunning: return .notRunning
+        }
+    }
+
+    func queryStatusBlocking() -> HelperQuery {
+        let first = query(timeout: 0.5)
+        // The helper cannot answer while macOS applies a display configuration.
+        return first == .unresponsive ? query(timeout: 2.0) : first
+    }
+
+    private func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let response = sendBlocking(request, timeout: timeout)
-                continuation.resume(returning: response)
+                continuation.resume(returning: work())
             }
         }
     }
 
-    static func queryStatusAsync(timeout: TimeInterval = 0.5) async -> VirtualHiDPIHelperStatus? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let status = queryStatusBlocking(timeout: timeout)
-                continuation.resume(returning: status)
+    private func mutate(_ request: VirtualHiDPIRequest, timeout: TimeInterval) async -> HelperResult {
+        await inBackground {
+            switch send(request, timeout: timeout) {
+            case .response(.mutation(let success, let status, let error)):
+                if let error {
+                    LuxLog.helper.error("Helper request failed: \(error, privacy: .public)")
+                }
+                return HelperResult(success: success, helper: .running(status))
+            case .response, .unresponsive:
+                return HelperResult(success: false, helper: queryStatusBlocking())
+            case .notRunning:
+                return HelperResult(success: false, helper: .notRunning)
             }
         }
     }
+
+    // MARK: - Requests
 
     /// Ensures a compatible `LuxHiDPIHelper` process is running and accepting connections.
-    static func ensureHelperRunning() async -> VirtualHiDPIHelperStatus? {
-        if let existing = await queryStatusAsync() {
-            if existing.protocolVersion == VirtualHiDPIProtocol.version {
-                return existing
-            }
-            _ = await sendAsync(.shutdown, timeout: 2.0)
-            let stopDeadline = Date().addingTimeInterval(2.0)
-            while Date() < stopDeadline {
-                if await queryStatusAsync(timeout: 0.2) == nil { break }
-                try? await Task.sleep(nanoseconds: 50_000_000)
+    private func ensureHelperRunning() async -> Bool {
+        var state = await inBackground { queryStatusBlocking() }
+        if case .running(let status) = state {
+            if status.protocolVersion == VirtualHiDPIProtocol.version { return true }
+            _ = await inBackground { stopHelperBlocking() }
+            state = .notRunning
+        }
+        if state == .notRunning {
+            guard Self.spawnHelperDetached() else {
+                LuxLog.helper.error("Cannot start LuxHiDPIHelper")
+                return false
             }
         }
-
-        guard spawnHelperDetached() else { return nil }
 
         let deadline = Date().addingTimeInterval(2.5)
         while Date() < deadline {
-            if let status = await queryStatusAsync(timeout: 0.3),
+            if case .running(let status) = await inBackground({ query(timeout: 0.3) }),
                status.protocolVersion == VirtualHiDPIProtocol.version {
-                return status
+                return true
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        return nil
+        LuxLog.helper.error("LuxHiDPIHelper did not become ready")
+        return false
     }
 
-    static func enable(
+    /// Returns `true` when no helper listens at `socketPath`.
+    private func stopHelperBlocking() -> Bool {
+        _ = send(.shutdown, timeout: 2.0)
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if query(timeout: 0.2) == .notRunning { return true }
+            usleep(50_000)
+        }
+        return false
+    }
+
+    func enable(
         physicalID: CGDirectDisplayID,
         displayName: String,
         option: HiDPIResolutionOption,
         presets: [HiDPIResolutionOption],
         persistenceKey: String
-    ) async -> (success: Bool, status: VirtualHiDPIHelperStatus?) {
-        guard await ensureHelperRunning() != nil else {
-            return (false, nil)
-        }
-        let response = await sendAsync(
-            .enable(
-                physicalID: physicalID,
-                displayName: displayName,
-                option: option,
-                presets: presets,
-                persistenceKey: persistenceKey
-            ),
-            timeout: 12.0
+    ) async -> HelperResult {
+        let request = VirtualHiDPIRequest.enable(
+            physicalID: physicalID,
+            displayName: displayName,
+            option: option,
+            presets: presets,
+            persistenceKey: persistenceKey
         )
-        if case .mutation(let ok, let status, _) = response {
-            return (ok, status)
+        var result = HelperResult(success: false, helper: .notRunning)
+        // The helper can exit because it is idle between the status check and this request.
+        for _ in 0..<2 {
+            guard await ensureHelperRunning() else { break }
+            result = await mutate(request, timeout: 12.0)
+            guard result.helper == .notRunning else { return result }
         }
-        return (false, await queryStatusAsync())
+        return HelperResult(success: false, helper: await inBackground { queryStatusBlocking() })
     }
 
-    static func unmirror(physicalID: CGDirectDisplayID) async -> (success: Bool, status: VirtualHiDPIHelperStatus?) {
-        let response = await sendAsync(.unmirror(physicalID: physicalID), timeout: 4.0)
-        if case .mutation(let ok, let status, _) = response {
-            return (ok, status)
-        }
-        return (false, await queryStatusAsync())
+    func unmirror(physicalID: CGDirectDisplayID) async -> HelperResult {
+        await mutate(.unmirror(physicalID: physicalID), timeout: 4.0)
     }
 
-    static func disable(physicalID: CGDirectDisplayID) async -> (success: Bool, status: VirtualHiDPIHelperStatus?) {
-        let response = await sendAsync(.disable(physicalID: physicalID), timeout: 6.0)
-        if case .mutation(let ok, let status, _) = response {
-            return (ok, status)
-        }
-        return (false, await queryStatusAsync())
+    func disable(physicalID: CGDirectDisplayID) async -> HelperResult {
+        await mutate(.disable(physicalID: physicalID), timeout: 6.0)
     }
 
-    static func pruneDisconnected(onlineIDs: [CGDirectDisplayID]) async -> VirtualHiDPIHelperStatus? {
-        guard access(VirtualHiDPIPaths.socketPath, F_OK) == 0 else { return nil }
-        let response = await sendAsync(.pruneDisconnected(onlineIDs: onlineIDs), timeout: 3.0)
-        if case .mutation(_, let status, _) = response {
-            return status
-        }
-        return nil
+    func pruneDisconnected(onlineIDs: [CGDirectDisplayID]) async -> HelperQuery {
+        await mutate(.pruneDisconnected(onlineIDs: onlineIDs), timeout: 3.0).helper
     }
+
+    func retireLegacyHelperBlocking() {
+        let legacyPath = VirtualHiDPIPaths.legacySocketPath
+        guard legacyPath != socketPath, access(legacyPath, F_OK) == 0 else { return }
+        guard VirtualHiDPIHelperClient(socketPath: legacyPath).stopHelperBlocking() else {
+            LuxLog.helper.error("Cannot stop the helper of an older Lux version")
+            return
+        }
+        _ = unlink(legacyPath)
+        _ = unlink(VirtualHiDPIProtocol.lockPath(forSocketPath: legacyPath))
+        // An older Lux that still runs holds this lock. Keep the file in that case.
+        if let lock = ProcessFileLock(path: VirtualHiDPIPaths.legacyAppLockPath) {
+            _ = unlink(VirtualHiDPIPaths.legacyAppLockPath)
+            lock.release()
+        }
+    }
+
+    // MARK: - Process Launch
 
     nonisolated private static func currentExecutablePath() -> String? {
         if let bundlePath = Bundle.main.executablePath, !bundlePath.isEmpty {

@@ -7,7 +7,7 @@ import LuxCore
 /// using reusable scratch buffers (zero heap allocations while dragging sliders) and restores original
 /// baseline tables on exit or when switching back to hardware DDC.
 @MainActor
-final class SoftwareBrightnessController {
+final class SoftwareBrightnessController: SoftwareDimming {
     private struct GammaTable {
         let red: [CGGammaValue]
         let green: [CGGammaValue]
@@ -41,7 +41,7 @@ final class SoftwareBrightnessController {
     private var scratchByDisplay: [CGDirectDisplayID: GammaScratch] = [:]
 
     /// Applies normalized brightness (`0.0...1.0`) to an external display via its gamma LUT.
-    func setBrightness(normalized: Double, for displayID: CGDirectDisplayID, force: Bool = false) {
+    func setBrightness(normalized: Double, for displayID: CGDirectDisplayID, force: Bool) {
         // Built-in Retina displays are brightness-controlled natively via DisplayServices only;
         // never touch their ColorSync gamma tables.
         guard CGDisplayIsBuiltin(displayID) == 0 else { return }

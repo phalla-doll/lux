@@ -4,14 +4,20 @@ import Foundation
 import IOKit
 import LuxCore
 
-/// Low-level Apple Silicon DDC/CI transport over `DCPAVServiceProxy` (`IOAVService` I2C).
-final class DDCService: @unchecked Sendable {
-    private typealias IOAVServiceRef = CFTypeRef
-    private typealias CreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
-    private typealias ReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
-    private typealias WriteI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+/// Synchronous brightness access to one monitor. `DDCService` calls it only on its serial queue.
+protocol BrightnessPort: Sendable {
+    func read() -> DDCPacket.VCPReading?
+    func write(_ value: UInt16) -> Bool
+}
 
-    private static let symbols: (
+/// Low-level Apple Silicon DDC/CI access over `DCPAVServiceProxy` (`IOAVService` I2C).
+private struct I2CBrightnessPort: BrightnessPort, @unchecked Sendable {
+    typealias IOAVServiceRef = CFTypeRef
+    typealias CreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
+    typealias ReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+    typealias WriteI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+
+    static let symbols: (
         create: CreateWithServiceFn,
         read: ReadI2CFn,
         write: WriteI2CFn
@@ -29,182 +35,14 @@ final class DDCService: @unchecked Sendable {
         )
     }()
 
-    private let avService: IOAVServiceRef
-    private let queue = DispatchQueue(label: "com.phalla.lux.ddc", qos: .userInteractive)
-    private let lock = NSLock()
-    private var pendingValue: UInt16?
-    private var pendingFailureHandler: (@Sendable () -> Void)?
-    private var isDraining = false
+    let avService: IOAVServiceRef
 
-    let registryPath: String
-
-    private init(avService: IOAVServiceRef, registryPath: String) {
-        self.avService = avService
-        self.registryPath = registryPath
+    func read() -> DDCPacket.VCPReading? {
+        readVCP(DDCPacket.vcpBrightness)
     }
 
-    /// Discovers all external `DCPAVServiceProxy` instances and maps them to `CGDirectDisplayID`s.
-    /// When `existing` is supplied, services with matching registry paths are reused to preserve
-    /// their coalescing queues and avoid churning `IOAVService` handles on manual refreshes.
-    static func discoverExternalServices(
-        for displayIDs: [CGDirectDisplayID],
-        reusing existing: [CGDirectDisplayID: DDCService] = [:],
-        displayLocations: [CGDirectDisplayID: String]? = nil
-    ) -> [CGDirectDisplayID: DDCService] {
-        guard let symbols else { return [:] }
-
-        var iterator: io_iterator_t = 0
-        let kr = IOServiceGetMatchingServices(
-            kIOMainPortDefault,
-            IOServiceMatching("DCPAVServiceProxy"),
-            &iterator
-        )
-        guard kr == KERN_SUCCESS else { return [:] }
-        defer { IOObjectRelease(iterator) }
-
-        var existingByPath: [String: DDCService] = [:]
-        for service in existing.values {
-            existingByPath[service.registryPath] = service
-        }
-        var candidates: [(service: DDCService, dispTag: String?)] = []
-
-        while case let ioService = IOIteratorNext(iterator), ioService != IO_OBJECT_NULL {
-            defer { IOObjectRelease(ioService) }
-
-            guard let locRef = IORegistryEntryCreateCFProperty(
-                ioService,
-                "Location" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue(),
-                  let location = locRef as? String,
-                  location == "External" else {
-                continue
-            }
-
-            var pathBuf = [CChar](repeating: 0, count: 1024)
-            IORegistryEntryGetPath(ioService, kIOServicePlane, &pathBuf)
-            let path = pathBuf.withUnsafeBufferPointer { buf in
-                buf.baseAddress.map { String(cString: $0) } ?? ""
-            }
-
-            let tag = DDCPacket.extractDisplayTag(from: path)
-            if let reused = existingByPath[path] {
-                candidates.append((reused, tag))
-                continue
-            }
-
-            guard let av = symbols.create(kCFAllocatorDefault, ioService)?.takeRetainedValue() else {
-                continue
-            }
-
-            candidates.append((DDCService(avService: av, registryPath: path), tag))
-        }
-
-        let externalDisplays = displayIDs.filter { CGDisplayIsBuiltin($0) == 0 }
-        var matched: [CGDirectDisplayID: DDCService] = [:]
-        var usedIndices = Set<Int>()
-
-        // Pass 1: Exact match via IODisplayLocation controller tag (e.g. "dispext1")
-        for displayID in externalDisplays {
-            let ioLocation: String?
-            if let displayLocations {
-                ioLocation = displayLocations[displayID]
-            } else {
-                ioLocation = PrivateDisplayBridge.ioDisplayLocation(for: displayID)
-            }
-            guard let ioLocation,
-                  let displayTag = DDCPacket.extractDisplayTag(from: ioLocation) else {
-                continue
-            }
-            if let idx = candidates.indices.first(where: { !usedIndices.contains($0) && candidates[$0].dispTag == displayTag }) {
-                matched[displayID] = candidates[idx].service
-                usedIndices.insert(idx)
-            }
-        }
-
-        // Pass 2: Fallback positional match for any remaining external display (handles single-monitor or future naming)
-        for displayID in externalDisplays where matched[displayID] == nil {
-            if let idx = candidates.indices.first(where: { !usedIndices.contains($0) }) {
-                matched[displayID] = candidates[idx].service
-                usedIndices.insert(idx)
-            }
-        }
-
-        return matched
-    }
-
-    /// Reads current and maximum hardware brightness (VCP `0x10`).
-    func readBrightness() -> DDCPacket.VCPReading? {
-        queue.sync {
-            readVCP(DDCPacket.vcpBrightness)
-        }
-    }
-
-    /// Coalesced async write: rapid key presses skip stale intermediate I2C packets and immediately converge to the latest value.
-    func setBrightnessCoalesced(_ value: Int, onFailure: (@Sendable () -> Void)? = nil) {
-        let clamped = UInt16(max(0, min(65535, value)))
-        lock.lock()
-        pendingValue = clamped
-        if let onFailure {
-            pendingFailureHandler = onFailure
-        }
-        let shouldStart = !isDraining
-        if shouldStart {
-            isDraining = true
-        }
-        lock.unlock()
-
-        guard shouldStart else { return }
-        scheduleDrain(after: 0)
-    }
-
-    private func scheduleDrain(after delay: TimeInterval) {
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.drainOneWrite()
-        }
-    }
-
-    private func drainOneWrite() {
-        lock.lock()
-        guard let target = pendingValue else {
-            pendingFailureHandler = nil
-            isDraining = false
-            lock.unlock()
-            return
-        }
-        let failureHandler = pendingFailureHandler
-        pendingValue = nil
-        lock.unlock()
-
-        let ok = writeVCP(DDCPacket.vcpBrightness, value: target)
-        if !ok {
-            failureHandler?()
-        }
-
-        lock.lock()
-        let hasMore = pendingValue != nil
-        if !hasMore {
-            pendingFailureHandler = nil
-            isDraining = false
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-
-        // Pace consecutive I2C writes so the monitor's MCU never drops packets.
-        // Scheduling via asyncAfter leaves the serial queue idle between writes so
-        // coalesced reads can interleave instead of starving behind a busy drain loop.
-        scheduleDrain(after: 0.028)
-    }
-
-    /// Synchronous VCP write (useful for diagnostics).
-    @discardableResult
-    func writeBrightnessSync(_ value: Int) -> Bool {
-        let clamped = UInt16(max(0, min(65535, value)))
-        return queue.sync {
-            writeVCP(DDCPacket.vcpBrightness, value: clamped)
-        }
+    func write(_ value: UInt16) -> Bool {
+        writeVCP(DDCPacket.vcpBrightness, value: value)
     }
 
     // MARK: - Private I2C Helpers
@@ -270,8 +108,163 @@ final class DDCService: @unchecked Sendable {
             }
             if attempt == 0 {
                 usleep(20_000)
+            } else {
+                LuxLog.ddc.error("DDC write failed: error \(wr)")
             }
         }
         return false
+    }
+}
+
+/// Serializes access to one monitor and skips values that a newer value replaced.
+final class DDCService: BrightnessTransport, @unchecked Sendable {
+    private struct PendingWrite {
+        let value: UInt16
+        let completion: @Sendable (Bool) -> Void
+    }
+
+    private let port: any BrightnessPort
+    private let queue = DispatchQueue(label: "com.phalla.lux.ddc", qos: .userInteractive)
+    private let lock = NSLock()
+    private var pending: PendingWrite?
+    private var isDraining = false
+
+    let registryPath: String
+
+    init(port: any BrightnessPort, registryPath: String) {
+        self.port = port
+        self.registryPath = registryPath
+    }
+
+    /// Discovers all external `DCPAVServiceProxy` instances and maps them to `CGDirectDisplayID`s.
+    /// When `existing` is supplied, services with matching registry paths are reused to preserve
+    /// their coalescing queues and avoid churning `IOAVService` handles on manual refreshes.
+    static func discoverExternalServices(
+        for displayIDs: [CGDirectDisplayID],
+        reusing existing: [CGDirectDisplayID: DDCService] = [:],
+        displayLocations: [CGDirectDisplayID: String]? = nil
+    ) -> [CGDirectDisplayID: DDCService] {
+        guard let symbols = I2CBrightnessPort.symbols else { return [:] }
+
+        var iterator: io_iterator_t = 0
+        let kr = IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            IOServiceMatching("DCPAVServiceProxy"),
+            &iterator
+        )
+        guard kr == KERN_SUCCESS else { return [:] }
+        defer { IOObjectRelease(iterator) }
+
+        var existingByPath: [String: DDCService] = [:]
+        for service in existing.values {
+            existingByPath[service.registryPath] = service
+        }
+        var candidates: [(service: DDCService, dispTag: String?)] = []
+
+        while case let ioService = IOIteratorNext(iterator), ioService != IO_OBJECT_NULL {
+            defer { IOObjectRelease(ioService) }
+
+            guard let locRef = IORegistryEntryCreateCFProperty(
+                ioService,
+                "Location" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue(),
+                  let location = locRef as? String,
+                  location == "External" else {
+                continue
+            }
+
+            var pathBuf = [CChar](repeating: 0, count: 1024)
+            IORegistryEntryGetPath(ioService, kIOServicePlane, &pathBuf)
+            let path = pathBuf.withUnsafeBufferPointer { buf in
+                buf.baseAddress.map { String(cString: $0) } ?? ""
+            }
+
+            let tag = DDCPacket.extractDisplayTag(from: path)
+            if let reused = existingByPath[path] {
+                candidates.append((reused, tag))
+                continue
+            }
+
+            guard let av = symbols.create(kCFAllocatorDefault, ioService)?.takeRetainedValue() else {
+                continue
+            }
+
+            candidates.append((DDCService(port: I2CBrightnessPort(avService: av), registryPath: path), tag))
+        }
+
+        let externalDisplays = displayIDs.filter { CGDisplayIsBuiltin($0) == 0 }
+        var matched: [CGDirectDisplayID: DDCService] = [:]
+        var usedIndices = Set<Int>()
+
+        // Pass 1: Exact match via IODisplayLocation controller tag (e.g. "dispext1")
+        for displayID in externalDisplays {
+            let ioLocation: String?
+            if let displayLocations {
+                ioLocation = displayLocations[displayID]
+            } else {
+                ioLocation = PrivateDisplayBridge.ioDisplayLocation(for: displayID)
+            }
+            guard let ioLocation,
+                  let displayTag = DDCPacket.extractDisplayTag(from: ioLocation) else {
+                continue
+            }
+            if let idx = candidates.indices.first(where: { !usedIndices.contains($0) && candidates[$0].dispTag == displayTag }) {
+                matched[displayID] = candidates[idx].service
+                usedIndices.insert(idx)
+            }
+        }
+
+        // Pass 2: Fallback positional match for any remaining external display (handles single-monitor or future naming)
+        for displayID in externalDisplays where matched[displayID] == nil {
+            if let idx = candidates.indices.first(where: { !usedIndices.contains($0) }) {
+                matched[displayID] = candidates[idx].service
+                usedIndices.insert(idx)
+            }
+        }
+
+        return matched
+    }
+
+    func readBrightness() -> DDCPacket.VCPReading? {
+        queue.sync { port.read() }
+    }
+
+    func setBrightnessCoalesced(_ value: Int, completion: @escaping @Sendable (Bool) -> Void) {
+        let clamped = UInt16(max(0, min(65535, value)))
+        lock.lock()
+        pending = PendingWrite(value: clamped, completion: completion)
+        let shouldStart = !isDraining
+        isDraining = true
+        lock.unlock()
+
+        if shouldStart {
+            scheduleDrain(after: 0)
+        }
+    }
+
+    private func scheduleDrain(after delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.drainOneWrite()
+        }
+    }
+
+    private func drainOneWrite() {
+        lock.lock()
+        guard let next = pending else {
+            isDraining = false
+            lock.unlock()
+            return
+        }
+        pending = nil
+        lock.unlock()
+
+        next.completion(port.write(next.value))
+
+        // Pace consecutive I2C writes so the monitor's MCU never drops packets. This also runs
+        // after the last write, so a value that arrives early keeps the same interval, and the
+        // queue stays free for reads between writes.
+        scheduleDrain(after: 0.028)
     }
 }
