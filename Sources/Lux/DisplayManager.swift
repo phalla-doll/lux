@@ -50,6 +50,7 @@ final class DisplayManager: ObservableObject {
     @Published var activeMode: ActiveMonitorMode {
         didSet {
             UserDefaults.standard.set(activeMode.rawValue, forKey: Self.modeDefaultsKey)
+            updateFocusObserver()
             publishKeyRoute()
             refreshActiveDisplay()
         }
@@ -112,10 +113,14 @@ final class DisplayManager: ObservableObject {
     private var suppressReconfigUntil: Date = .distantPast
     private var focusedWindowDisplayIDCache: CGDirectDisplayID?
     private var isRefreshingFocusedWindowDisplay = false
+    private var needsFocusedWindowRefresh = false
     private let hud = BrightnessHUDController()
     private let softwareBrightness = SoftwareBrightnessController()
     private let hiDPIController = HiDPIController()
     private let systemWideAXElement = AXUIElementCreateSystemWide()
+    private lazy var focusObserver = FocusedWindowObserver { [weak self] in
+        self?.refreshFocusedWindowDisplayAsync()
+    }
 
     init() {
         // Prevent a busy/hung focused app from stalling background AX queries.
@@ -133,6 +138,7 @@ final class DisplayManager: ObservableObject {
 
     /// Starts the initial asynchronous display discovery after the menu bar item is installed.
     func start() {
+        updateFocusObserver()
         refreshFocusedWindowDisplayAsync()
         refreshDisplays()
     }
@@ -156,6 +162,7 @@ final class DisplayManager: ObservableObject {
         persistOffsetsNow()
         inFlightDDCProbes.removeAll()
         stopBuiltinBrightnessObserver()
+        focusObserver.stop()
         CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, Unmanaged.passUnretained(self).toOpaque())
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -617,9 +624,22 @@ final class DisplayManager: ObservableObject {
         )
     }
 
+    private func updateFocusObserver() {
+        if activeMode == .window {
+            focusObserver.observeFrontmostApplication()
+        } else {
+            focusObserver.stop()
+        }
+    }
+
     /// Resolves the focused window's display asynchronously so AX IPC never blocks the key event tap.
     private func refreshFocusedWindowDisplayAsync() {
-        guard activeMode == .window, !isRefreshingFocusedWindowDisplay else { return }
+        guard activeMode == .window else { return }
+        guard !isRefreshingFocusedWindowDisplay else {
+            // Focus changed during the query, so its result can be old.
+            needsFocusedWindowRefresh = true
+            return
+        }
         isRefreshingFocusedWindowDisplay = true
         let ax = SendableAXElement(element: systemWideAXElement)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -634,6 +654,10 @@ final class DisplayManager: ObservableObject {
                 let resolved = self.resolveActiveDisplayID()
                 if self.activeDisplayID != resolved {
                     self.activeDisplayID = resolved
+                }
+                if self.needsFocusedWindowRefresh {
+                    self.needsFocusedWindowRefresh = false
+                    self.refreshFocusedWindowDisplayAsync()
                 }
             }
         }
@@ -1037,6 +1061,7 @@ final class DisplayManager: ObservableObject {
         for name in focusChangeNames {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.updateFocusObserver()
                     self?.refreshFocusedWindowDisplayAsync()
                 }
             }
