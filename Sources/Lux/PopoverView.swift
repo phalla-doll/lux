@@ -367,6 +367,11 @@ private struct DisplayRow: View {
         return "Software auto-brightness synced with built-in Retina sensor. Monitor hardware OSD is left untouched."
     }
 
+    private var nameTooltip: String {
+        guard display.isSoftwareControlled, !isAutoSynced else { return display.name }
+        return "\(display.name)\nThis monitor does not answer over DDC/CI, so Lux dims it in software."
+    }
+
     private var hiDPITooltip: String {
         switch display.hiDPI.capability {
         case .native:
@@ -387,46 +392,21 @@ private struct DisplayRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isActive ? .primary : .secondary)
-                    .frame(width: 16, alignment: .center)
+                DisplayIcon(isBuiltin: display.isBuiltin, isActive: isActive)
 
                 Text(display.name)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-
-                if isActive {
-                    Text("Active")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
+                    .help(nameTooltip)
 
                 if isAutoSynced {
-                    if isActive {
-                        Text("·")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                    }
                     Text("Auto")
                         .font(.system(size: 10.5, weight: .regular))
                         .foregroundStyle(.tertiary)
                         .fixedSize()
                         .help(autoSyncTooltip)
-                } else if display.isSoftwareControlled {
-                    if isActive {
-                        Text("·")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Text("Software")
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize()
-                        .help("Monitor didn't respond to hardware DDC/CI — using smooth ColorSync gamma dimming.")
                 }
 
                 Spacer(minLength: 4)
