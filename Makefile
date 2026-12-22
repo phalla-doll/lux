@@ -1,6 +1,7 @@
 APP_NAME := Lux
 HELPER_NAME := LuxHiDPIHelper
 BUNDLE_ID := com.phalla.lux
+HELPER_BUNDLE_ID := com.phalla.lux.helper
 BUILD_DIR := build
 APP_BUNDLE := $(BUILD_DIR)/$(APP_NAME).app
 BIN_PATH := .build/release/$(APP_NAME)
@@ -14,8 +15,11 @@ SDK_VERSION := $(shell xcrun --show-sdk-version)
 # When unset, auto-selects a valid local signing identity so macOS TCC (Accessibility)
 # preserves permissions across rebuilds instead of resetting on ad-hoc cdhash changes.
 SIGN_IDENTITY ?=
+# Keychain profile for `make notarize`. Create it with `xcrun notarytool store-credentials`.
+NOTARY_PROFILE ?=
+ZIP := $(BUILD_DIR)/$(APP_NAME).zip
 
-.PHONY: all build install run check test clean
+.PHONY: all build install run check test notarize clean
 
 all: build
 
@@ -71,8 +75,15 @@ $(APP_BUNDLE): $(BIN_PATH) $(HELPER_BIN_PATH) $(ICNS) $(ASSETS_CAR) Info.plist M
 	else \
 		echo "Signing $(APP_BUNDLE) with identity $$IDENTITY"; \
 	fi; \
-	codesign --force --sign "$$IDENTITY" $(APP_BUNDLE)/Contents/Helpers/$(HELPER_NAME) && \
-	codesign --force --deep --sign "$$IDENTITY" --identifier $(BUNDLE_ID) $(APP_BUNDLE)
+	TIMESTAMP=--timestamp=none; \
+	if security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$$IDENTITY" | grep -q '"Developer ID Application:'; then \
+		TIMESTAMP=--timestamp; \
+	fi; \
+	codesign --force --options runtime $$TIMESTAMP --sign "$$IDENTITY" \
+		--identifier $(HELPER_BUNDLE_ID) $(APP_BUNDLE)/Contents/Helpers/$(HELPER_NAME) && \
+	codesign --force --options runtime $$TIMESTAMP --sign "$$IDENTITY" \
+		--identifier $(BUNDLE_ID) $(APP_BUNDLE) && \
+	codesign --verify --strict --deep $(APP_BUNDLE)
 	@echo "Built $(APP_BUNDLE)"
 
 install: build
@@ -100,6 +111,14 @@ check: build
 
 test:
 	swift test
+
+# Requires a Developer ID Application certificate and NOTARY_PROFILE.
+notarize: build
+	@test -n "$(NOTARY_PROFILE)" || { echo "Set NOTARY_PROFILE=<keychain profile>"; exit 1; }
+	ditto -c -k --keepParent $(APP_BUNDLE) $(ZIP)
+	xcrun notarytool submit $(ZIP) --keychain-profile "$(NOTARY_PROFILE)" --wait
+	xcrun stapler staple $(APP_BUNDLE)
+	ditto -c -k --keepParent $(APP_BUNDLE) $(ZIP)
 
 clean:
 	rm -rf $(BUILD_DIR) .build
