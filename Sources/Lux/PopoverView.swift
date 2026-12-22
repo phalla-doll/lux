@@ -8,7 +8,8 @@ struct PopoverView: View {
     @ObservedObject var keyTap: BrightnessKeyTap
     let onQuit: () -> Void
 
-    @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+    @State private var loginItemStatus = SMAppService.mainApp.status
+    @State private var loginItemError: String?
     @State private var refreshRotation: Double = 0
     @State private var isRefreshHovered: Bool = false
     @State private var isQuitHovered: Bool = false
@@ -36,6 +37,9 @@ struct PopoverView: View {
                             isActive: display.id == displayManager.activeDisplayID,
                             isAutoSynced: !display.isBuiltin && isAutoSyncActive,
                             syncOffsetPercent: displayManager.syncOffsetPercentage(for: display),
+                            hiDPIFailureMessage: displayManager.hiDPIFailure.flatMap {
+                                $0.displayID == display.id ? $0.message : nil
+                            },
                             onChange: { newValue in
                                 displayManager.setBrightness(newValue, for: display.id)
                             },
@@ -70,7 +74,8 @@ struct PopoverView: View {
         .frame(width: 328)
         .onAppear {
             keyTap.refreshPermissionAndStart()
-            launchAtLogin = SMAppService.mainApp.status == .enabled
+            loginItemStatus = SMAppService.mainApp.status
+            loginItemError = nil
         }
     }
 
@@ -91,7 +96,7 @@ struct PopoverView: View {
                 withAnimation(.easeInOut(duration: 0.45)) {
                     refreshRotation += 360
                 }
-                displayManager.refreshDisplays()
+                displayManager.refreshDisplaysManually()
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 11.5, weight: .medium))
@@ -107,6 +112,7 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .onHover { isRefreshHovered = $0 }
             .help("Refresh displays")
+            .accessibilityLabel("Refresh displays")
         }
         .padding(.horizontal, 2)
     }
@@ -176,7 +182,7 @@ struct PopoverView: View {
 
                 Spacer()
 
-                Picker("", selection: $displayManager.activeMode) {
+                Picker("Active monitor", selection: $displayManager.activeMode) {
                     ForEach(ActiveMonitorMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
@@ -196,7 +202,7 @@ struct PopoverView: View {
 
                     Spacer()
 
-                    Toggle("", isOn: $displayManager.syncExternalAutoBrightness)
+                    Toggle("Auto-brightness", isOn: $displayManager.syncExternalAutoBrightness)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
@@ -212,24 +218,42 @@ struct PopoverView: View {
                 }
             }
 
-            HStack {
-                Text("Launch at login")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.9))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Launch at login")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary.opacity(0.9))
 
-                Spacer()
+                    Spacer()
 
-                Toggle("", isOn: Binding(
-                    get: { launchAtLogin },
-                    set: { enabled in
-                        toggleLaunchAtLogin(enabled)
+                    Toggle("Launch at login", isOn: Binding(
+                        // An item that waits for approval is registered, so show it as on.
+                        get: { loginItemStatus == .enabled || loginItemStatus == .requiresApproval },
+                        set: { setLaunchAtLogin($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+                .frame(minHeight: 22)
+
+                if loginItemStatus == .requiresApproval {
+                    HStack(spacing: 6) {
+                        Text("Allow Lux in Login Items to complete this.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Button("Open Settings") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        .controlSize(.mini)
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+                } else if let loginItemError {
+                    Text(loginItemError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .frame(minHeight: 22)
         }
         .padding(.horizontal, 2)
     }
@@ -270,17 +294,21 @@ struct PopoverView: View {
         }
     }
 
-    private func toggleLaunchAtLogin(_ enabled: Bool) {
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        loginItemError = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLogin = SMAppService.mainApp.status == .enabled
         } catch {
-            launchAtLogin = SMAppService.mainApp.status == .enabled
+            // Registration also throws while the item waits for approval. The hint covers that case.
+            if SMAppService.mainApp.status != .requiresApproval {
+                loginItemError = "Launch at login did not change: \(error.localizedDescription)"
+            }
         }
+        loginItemStatus = SMAppService.mainApp.status
     }
 }
 
@@ -289,6 +317,7 @@ private struct DisplayRow: View {
     let isActive: Bool
     let isAutoSynced: Bool
     let syncOffsetPercent: Int?
+    let hiDPIFailureMessage: String?
     let onChange: (Int) -> Void
     let onToggleHiDPI: () -> Void
     let onSelectHiDPIResolution: (HiDPIResolutionOption) -> Void
@@ -302,6 +331,7 @@ private struct DisplayRow: View {
         isActive: Bool,
         isAutoSynced: Bool,
         syncOffsetPercent: Int?,
+        hiDPIFailureMessage: String?,
         onChange: @escaping (Int) -> Void,
         onToggleHiDPI: @escaping () -> Void,
         onSelectHiDPIResolution: @escaping (HiDPIResolutionOption) -> Void
@@ -310,6 +340,7 @@ private struct DisplayRow: View {
         self.isActive = isActive
         self.isAutoSynced = isAutoSynced
         self.syncOffsetPercent = syncOffsetPercent
+        self.hiDPIFailureMessage = hiDPIFailureMessage
         self.onChange = onChange
         self.onToggleHiDPI = onToggleHiDPI
         self.onSelectHiDPIResolution = onSelectHiDPIResolution
@@ -434,6 +465,15 @@ private struct DisplayRow: View {
                     }
                 )
                 .tint(.primary)
+                .accessibilityLabel("\(display.name) brightness")
+                .accessibilityValue("\(display.percentage) percent")
+            }
+
+            if let hiDPIFailureMessage {
+                Text(hiDPIFailureMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onChange(of: display.brightness) { _, newBrightness in
@@ -524,6 +564,7 @@ private struct HiDPIMenuPill: View {
         .onHover { isHovered = $0 }
         .background(AnchorViewRepresentable(viewRef: $anchorView))
         .help(tooltip)
+        .accessibilityLabel(state.isEnabled ? "HiDPI menu, on" : "HiDPI menu, off")
     }
 
     private var foregroundColor: Color {
