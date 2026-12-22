@@ -50,6 +50,7 @@ final class VirtualHiDPIHelperServer {
 
         let server = VirtualHiDPIHelperServer(socketPath: socketPath, lock: lock)
         guard server.start() else {
+            LuxLog.helper.error("Cannot listen on the helper socket: errno \(errno)")
             lock.release()
             exit(1)
         }

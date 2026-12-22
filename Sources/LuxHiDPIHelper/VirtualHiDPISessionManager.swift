@@ -7,10 +7,6 @@ import LuxCore
 /// parked and rebuilt when the same monitor reconnects.
 @MainActor
 final class VirtualHiDPISessionManager {
-    nonisolated(unsafe) private static let modeCopyOptions: CFDictionary = [
-        kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any
-    ] as CFDictionary
-
     private struct VirtualMirrorSession {
         let physicalID: CGDirectDisplayID
         let serial: UInt32
@@ -84,14 +80,14 @@ final class VirtualHiDPISessionManager {
                existing.activeOption.height == option.height {
                 return true
             }
-            let rawModes = Self.copyAllCGModes(for: virtualID)
-            if let matchingMode = Self.bestMatchingCGMode(
+            let rawModes = DisplaySystem.copyAllModes(for: virtualID)
+            if let matchingMode = DisplaySystem.bestMatchingMode(
                 in: rawModes,
                 width: option.width,
                 height: option.height,
                 isHiDPI: true,
                 preferredRefreshRate: option.refreshRate
-            ), Self.configureMode(matchingMode, for: virtualID, option: .forSession) {
+            ), DisplaySystem.configureMode(matchingMode, for: virtualID, option: .forSession) {
                 existing.activeOption = option
                 sessionsByPhysical[physicalID] = existing
                 return true
@@ -154,6 +150,7 @@ final class VirtualHiDPISessionManager {
                 }
             }
         ) else {
+            LuxLog.helper.error("macOS did not create a virtual display for display \(physicalID)")
             return false
         }
         let virtualID = handle.displayID
@@ -171,6 +168,7 @@ final class VirtualHiDPISessionManager {
         onSessionsChanged?()
 
         guard await waitUntilVirtualDisplayReady(virtualID, option: option, timeout: 2.0) else {
+            LuxLog.helper.error("Virtual display \(virtualID) was not ready in 2 s")
             teardownSessionSync(for: physicalID, unmirrorFirst: false)
             return false
         }
@@ -178,8 +176,8 @@ final class VirtualHiDPISessionManager {
         var applied = false
         for _ in 1...3 {
             if Task.isCancelled { break }
-            let virtualModes = Self.copyAllCGModes(for: virtualID)
-            let targetMode = Self.bestMatchingCGMode(
+            let virtualModes = DisplaySystem.copyAllModes(for: virtualID)
+            let targetMode = DisplaySystem.bestMatchingMode(
                 in: virtualModes,
                 width: option.width,
                 height: option.height,
@@ -208,6 +206,7 @@ final class VirtualHiDPISessionManager {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
         guard applied else {
+            LuxLog.helper.error("Cannot mirror display \(physicalID) to virtual display \(virtualID)")
             teardownSessionSync(for: physicalID, unmirrorFirst: false)
             return false
         }
@@ -241,7 +240,7 @@ final class VirtualHiDPISessionManager {
         guard await waitForOperation(on: physicalID, timeout: 3.0) else { return false }
         guard sessionsByPhysical[physicalID] != nil else {
             let removed = parkedSessions.remove(
-                for: .init(displayID: physicalID, persistenceKey: Self.persistenceKey(for: physicalID))
+                for: .init(displayID: physicalID, persistenceKey: DisplaySystem.persistenceKey(for: physicalID))
             )
             if removed { onSessionsChanged?() }
             return removed
@@ -279,7 +278,7 @@ final class VirtualHiDPISessionManager {
             guard let session = sessionsByPhysical[physicalID],
                   !virtualOperationsInFlight.contains(physicalID),
                   CGDisplayMirrorsDisplay(physicalID) != session.handle.displayID
-                    || Self.persistenceKey(for: physicalID) != session.persistenceKey else { continue }
+                    || DisplaySystem.persistenceKey(for: physicalID) != session.persistenceKey else { continue }
             parkSession(for: physicalID, onlineIDs: online)
         }
         recentlyAddedIDs.removeAll()
@@ -288,7 +287,7 @@ final class VirtualHiDPISessionManager {
         guard !parkedSessions.isEmpty else { return false }
         parkedSessions.updateOnlineDisplays(online)
         let candidates = online.sorted().filter(isRestoreCandidate).map {
-            VirtualHiDPIParkedSessions.Candidate(displayID: $0, persistenceKey: Self.persistenceKey(for: $0))
+            VirtualHiDPIParkedSessions.Candidate(displayID: $0, persistenceKey: DisplaySystem.persistenceKey(for: $0))
         }
         var needsRetry = false
         for match in parkedSessions.matches(for: candidates) {
@@ -316,16 +315,6 @@ final class VirtualHiDPISessionManager {
             && !retiredVirtualDisplayIDs.contains(displayID)
             && CGDisplayIsInMirrorSet(displayID) == 0
             && CGDisplayRotation(displayID) == 0
-    }
-
-    /// Must build the same key as `DisplayManager.displayPersistenceKey(for:)` in Lux.
-    private static func persistenceKey(for displayID: CGDirectDisplayID) -> String {
-        AutoBrightnessPolicy.displayPersistenceKey(
-            vendor: CGDisplayVendorNumber(displayID),
-            model: CGDisplayModelNumber(displayID),
-            serial: CGDisplaySerialNumber(displayID),
-            fallbackID: displayID
-        )
     }
 
     private func parkSession(for physicalID: CGDirectDisplayID, onlineIDs: Set<CGDirectDisplayID>) {
@@ -406,8 +395,8 @@ final class VirtualHiDPISessionManager {
             if Task.isCancelled { return false }
             if Self.onlineDisplayIDs().contains(virtualID),
                CGDisplayCopyDisplayMode(virtualID) != nil {
-                let modes = Self.copyAllCGModes(for: virtualID)
-                if Self.bestMatchingCGMode(
+                let modes = DisplaySystem.copyAllModes(for: virtualID)
+                if DisplaySystem.bestMatchingMode(
                     in: modes,
                     width: option.width,
                     height: option.height,
@@ -441,62 +430,13 @@ final class VirtualHiDPISessionManager {
         retiredVirtualDisplayIDs.formIntersection(online)
     }
 
-    nonisolated static func onlineDisplayIDs() -> [CGDirectDisplayID] {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
-        return Array(ids.prefix(Int(count)))
+    private static func onlineDisplayIDs() -> [CGDirectDisplayID] {
+        DisplaySystem.onlineDisplayIDs() ?? []
     }
 
     nonisolated private static func virtualProductID(pixelWidth: Int, pixelHeight: Int) -> UInt32 {
         0x4000_0000
             | ((UInt32(truncatingIfNeeded: pixelWidth) & 0xFFFF) << 16)
             | (UInt32(truncatingIfNeeded: pixelHeight) & 0xFFFF)
-    }
-
-    nonisolated private static func copyAllCGModes(for displayID: CGDirectDisplayID) -> [CGDisplayMode] {
-        (CGDisplayCopyAllDisplayModes(displayID, modeCopyOptions) as? [CGDisplayMode]) ?? []
-    }
-
-    nonisolated private static func configureMode(
-        _ mode: CGDisplayMode,
-        for displayID: CGDirectDisplayID,
-        option: CGConfigureOption
-    ) -> Bool {
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            return false
-        }
-        guard CGConfigureDisplayWithDisplayMode(config, displayID, mode, nil) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        return CGCompleteDisplayConfiguration(config, option) == .success
-    }
-
-    nonisolated private static func bestMatchingCGMode(
-        in modes: [CGDisplayMode],
-        width: Int,
-        height: Int,
-        isHiDPI: Bool,
-        preferredRefreshRate: Double
-    ) -> CGDisplayMode? {
-        let candidates = modes.filter { mode in
-            guard mode.isUsableForDesktopGUI() else { return false }
-            let modeHiDPI = mode.pixelWidth > mode.width && mode.pixelHeight > mode.height
-            return mode.width == width && mode.height == height && modeHiDPI == isHiDPI
-        }
-        guard !candidates.isEmpty else { return nil }
-        return candidates.min { lhs, rhs in
-            if preferredRefreshRate > 1.0 {
-                let d1 = abs(lhs.refreshRate - preferredRefreshRate)
-                let d2 = abs(rhs.refreshRate - preferredRefreshRate)
-                if abs(d1 - d2) > 0.5 {
-                    return d1 < d2
-                }
-            }
-            return lhs.refreshRate > rhs.refreshRate
-        }
     }
 }
