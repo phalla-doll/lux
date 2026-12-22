@@ -90,11 +90,11 @@ public enum VirtualHiDPIProtocol: Sendable {
     public static let maxUnixSocketPathBytes = 100
     public static let maxMessageBytes = 256 * 1024
 
-    public static func socketPath(cachesDirectory: String?, uid: UInt32) -> String {
-        if let cachesDirectory, !cachesDirectory.isEmpty {
-            let trimmed = cachesDirectory.hasSuffix("/")
-                ? String(cachesDirectory.dropLast())
-                : cachesDirectory
+    public static func socketPath(directory: String?, uid: UInt32) -> String {
+        if let directory, !directory.isEmpty {
+            let trimmed = directory.hasSuffix("/")
+                ? String(directory.dropLast())
+                : directory
             let candidate = "\(trimmed)/com.phalla.lux/hidpi.sock"
             if candidate.utf8.count <= maxUnixSocketPathBytes {
                 return candidate
@@ -110,11 +110,11 @@ public enum VirtualHiDPIProtocol: Sendable {
         return socketPath + ".lock"
     }
 
-    public static func appLockPath(cachesDirectory: String?, uid: UInt32) -> String {
-        if let cachesDirectory, !cachesDirectory.isEmpty {
-            let trimmed = cachesDirectory.hasSuffix("/")
-                ? String(cachesDirectory.dropLast())
-                : cachesDirectory
+    public static func appLockPath(directory: String?, uid: UInt32) -> String {
+        if let directory, !directory.isEmpty {
+            let trimmed = directory.hasSuffix("/")
+                ? String(directory.dropLast())
+                : directory
             return "\(trimmed)/com.phalla.lux/app.lock"
         }
         return "/tmp/lux-app-\(uid).lock"
@@ -138,12 +138,18 @@ public enum VirtualHiDPIProtocol: Sendable {
 }
 
 public enum VirtualHiDPIPaths {
-    public static var cachesDirectory: String? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.path
+    /// Application Support, because macOS and cleanup tools can delete files in Caches. Without
+    /// its socket and lock files a running helper is unreachable and a second one can start.
+    private static var supportDirectory: String? { path(of: .applicationSupportDirectory) }
+    /// The location used by Lux versions that stored these files in Caches.
+    private static var legacyDirectory: String? { path(of: .cachesDirectory) }
+
+    private static func path(of directory: FileManager.SearchPathDirectory) -> String? {
+        FileManager.default.urls(for: directory, in: .userDomainMask).first?.path
     }
 
     public static var socketPath: String {
-        VirtualHiDPIProtocol.socketPath(cachesDirectory: cachesDirectory, uid: getuid())
+        VirtualHiDPIProtocol.socketPath(directory: supportDirectory, uid: getuid())
     }
 
     public static var helperLockPath: String {
@@ -151,7 +157,15 @@ public enum VirtualHiDPIPaths {
     }
 
     public static var appLockPath: String {
-        VirtualHiDPIProtocol.appLockPath(cachesDirectory: cachesDirectory, uid: getuid())
+        VirtualHiDPIProtocol.appLockPath(directory: supportDirectory, uid: getuid())
+    }
+
+    public static var legacySocketPath: String {
+        VirtualHiDPIProtocol.socketPath(directory: legacyDirectory, uid: getuid())
+    }
+
+    public static var legacyAppLockPath: String {
+        VirtualHiDPIProtocol.appLockPath(directory: legacyDirectory, uid: getuid())
     }
 
     public static func ensureParentDirectory(for path: String) {

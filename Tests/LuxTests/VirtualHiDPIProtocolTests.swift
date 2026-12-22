@@ -4,33 +4,33 @@ import Testing
 
 @Suite("VirtualHiDPIProtocol")
 struct VirtualHiDPIProtocolTests {
-    @Test("Socket path uses caches directory when within Unix sun_path limit")
+    @Test("Socket path uses the support directory when within Unix sun_path limit")
     func socketPathWithinLimit() {
         let path = VirtualHiDPIProtocol.socketPath(
-            cachesDirectory: "/Users/alice/Library/Caches",
+            directory: "/Users/alice/Library/Application Support",
             uid: 501
         )
-        #expect(path == "/Users/alice/Library/Caches/com.phalla.lux/hidpi.sock")
+        #expect(path == "/Users/alice/Library/Application Support/com.phalla.lux/hidpi.sock")
         #expect(path.utf8.count <= VirtualHiDPIProtocol.maxUnixSocketPathBytes)
-        #expect(VirtualHiDPIProtocol.lockPath(forSocketPath: path) == "/Users/alice/Library/Caches/com.phalla.lux/hidpi.lock")
+        #expect(VirtualHiDPIProtocol.lockPath(forSocketPath: path) == "/Users/alice/Library/Application Support/com.phalla.lux/hidpi.lock")
     }
 
     @Test("Socket path trims trailing slash and falls back to /tmp when path is too long or nil")
     func socketPathFallbacks() {
         let trimmed = VirtualHiDPIProtocol.socketPath(
-            cachesDirectory: "/Users/bob/Library/Caches/",
+            directory: "/Users/bob/Library/Application Support/",
             uid: 501
         )
-        #expect(trimmed == "/Users/bob/Library/Caches/com.phalla.lux/hidpi.sock")
+        #expect(trimmed == "/Users/bob/Library/Application Support/com.phalla.lux/hidpi.sock")
 
-        let veryLongDir = "/Users/" + String(repeating: "a", count: 95) + "/Library/Caches"
-        let fallbackLong = VirtualHiDPIProtocol.socketPath(cachesDirectory: veryLongDir, uid: 502)
+        let veryLongDir = "/Users/" + String(repeating: "a", count: 95) + "/Library/Application Support"
+        let fallbackLong = VirtualHiDPIProtocol.socketPath(directory: veryLongDir, uid: 502)
         #expect(fallbackLong == "/tmp/lux-hidpi-502.sock")
 
-        let fallbackNil = VirtualHiDPIProtocol.socketPath(cachesDirectory: nil, uid: 503)
+        let fallbackNil = VirtualHiDPIProtocol.socketPath(directory: nil, uid: 503)
         #expect(fallbackNil == "/tmp/lux-hidpi-503.sock")
 
-        let appLock = VirtualHiDPIProtocol.appLockPath(cachesDirectory: nil, uid: 503)
+        let appLock = VirtualHiDPIProtocol.appLockPath(directory: nil, uid: 503)
         #expect(appLock == "/tmp/lux-app-503.lock")
     }
 
