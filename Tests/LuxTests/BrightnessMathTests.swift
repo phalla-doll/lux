@@ -37,22 +37,20 @@ struct BrightnessMathTests {
         #expect(BrightnessMath.normalized(current: 20, max: 0) == 0.0)
     }
 
-    @Test("Converts Quartz top-left window coordinates to Cocoa bottom-left center")
-    func quartzToCocoaCenter() {
-        // Primary screen: 1800 x 1169; window on external monitor to the right at Quartz (2000, 100, 800, 600)
-        let center = BrightnessMath.cocoaWindowCenter(
-            quartzOrigin: CGPoint(x: 2000, y: 100),
-            size: CGSize(width: 800, height: 600),
-            primaryScreenHeight: 1169
-        )
-        #expect(center == CGPoint(x: 2400, y: 769))
+    @Test("Rescaling keeps the proportion when the maximum changes")
+    func rescaledKeepsProportion() {
+        #expect(BrightnessMath.rescaled(128, fromMax: 255, toMax: 100) == 50)
+        #expect(BrightnessMath.rescaled(50, fromMax: 100, toMax: 255) == 128)
+        #expect(BrightnessMath.rescaled(300, fromMax: 255, toMax: 100) == 100)
+        #expect(BrightnessMath.rescaled(5, fromMax: 0, toMax: 100) == 0)
+    }
 
-        // Invalid zero-sized window returns nil
-        #expect(BrightnessMath.cocoaWindowCenter(
-            quartzOrigin: .zero,
-            size: CGSize(width: 0, height: 100),
-            primaryScreenHeight: 1169
-        ) == nil)
+    @Test("Software level counts only the dimming that the backlight does not do")
+    func softwareLevelAfterHardwareLoss() {
+        #expect(BrightnessMath.softwareLevel(desired: 0.4, hardware: 0.4) == 1)
+        #expect(BrightnessMath.softwareLevel(desired: 0.2, hardware: 0.4) == 0.5)
+        #expect(BrightnessMath.softwareLevel(desired: 0.8, hardware: 0.4) == 1)
+        #expect(BrightnessMath.softwareLevel(desired: 0.5, hardware: 0) == 1)
     }
 
     @Test("Distance squared from point to rect")

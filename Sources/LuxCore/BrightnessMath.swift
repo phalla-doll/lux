@@ -75,16 +75,16 @@ public enum BrightnessMath: Sendable {
         return target
     }
 
-    /// Converts a Quartz top-left window rect into its Cocoa bottom-left center point.
-    public static func cocoaWindowCenter(
-        quartzOrigin: CGPoint,
-        size: CGSize,
-        primaryScreenHeight: CGFloat
-    ) -> CGPoint? {
-        guard size.width > 0, size.height > 0 else { return nil }
-        let centerX = quartzOrigin.x + size.width * 0.5
-        let centerY = primaryScreenHeight - (quartzOrigin.y + size.height * 0.5)
-        return CGPoint(x: centerX, y: centerY)
+    /// Converts a brightness value to the same proportion of a different maximum.
+    public static func rescaled(_ value: Int, fromMax: Int, toMax: Int) -> Int {
+        Int(round(normalized(current: value, max: fromMax) * Double(Swift.max(0, toMax))))
+    }
+
+    /// Software level to use when hardware control stops while the backlight stays at `hardware`.
+    /// The backlight already dims the screen, so software dims only the part below that level.
+    public static func softwareLevel(desired: Double, hardware: Double) -> Double {
+        guard hardware > 0 else { return 1 }
+        return Swift.max(0, Swift.min(1, desired / hardware))
     }
 
     /// Computes squared Euclidean distance from a point to the nearest point inside a rect (0 if contained).

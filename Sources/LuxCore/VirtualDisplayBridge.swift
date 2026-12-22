@@ -46,6 +46,22 @@ public enum VirtualDisplayBridge {
     private typealias ApplySettingsFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
     private typealias GetUInt32Fn = @convention(c) (AnyObject, Selector) -> UInt32
 
+    /// Synthetic vendor ID of Lux virtual displays ('LX').
+    public static let vendorID: UInt32 = 0x4C58
+
+    /// Identifies a Lux virtual display without the helper. A real monitor cannot match, because
+    /// its EDID model number has only 16 bits.
+    public static func isLuxVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        isLuxVirtualDisplay(
+            vendor: CGDisplayVendorNumber(displayID),
+            model: CGDisplayModelNumber(displayID)
+        )
+    }
+
+    public static func isLuxVirtualDisplay(vendor: UInt32, model: UInt32) -> Bool {
+        vendor == vendorID && model > 0xFFFF
+    }
+
     /// Returns `true` only when every private `CGVirtualDisplay*` class and required selector is present.
     public static let isAvailable: Bool = {
         guard let descCls = descriptorClass,
@@ -103,11 +119,6 @@ public enum VirtualDisplayBridge {
             self.displayID = displayID
         }
 
-        public func applyModes(_ modes: [ModeSpec], hiDPI: Bool = true) -> Bool {
-            guard let displayObject else { return false }
-            return VirtualDisplayBridge.applySettings(to: displayObject, modes: modes, hiDPI: hiDPI)
-        }
-
         public func invalidate() {
             displayObject = nil
         }
@@ -121,7 +132,7 @@ public enum VirtualDisplayBridge {
         maxPixelsHigh: UInt32,
         sizeInMillimeters: CGSize,
         serialNum: UInt32,
-        productID: UInt32 = 0x0001,
+        productID: UInt32,
         modes: [ModeSpec],
         onTermination: @escaping @Sendable () -> Void
     ) -> Handle? {
@@ -144,7 +155,7 @@ public enum VirtualDisplayBridge {
         callSetCGSize(descriptor, selSetSizeInMillimeters, safeSize)
 
         // Distinct non-Apple synthetic vendor/product IDs for Lux virtual displays
-        callSetUInt32(descriptor, selSetVendorID, 0x4C58)   // 'LX'
+        callSetUInt32(descriptor, selSetVendorID, vendorID)
         callSetUInt32(descriptor, selSetProductID, productID)
         callSetUInt32(descriptor, selSetSerialNum, max(1, serialNum))
 
