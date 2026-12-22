@@ -6,7 +6,6 @@ import Foundation
 enum PrivateDisplayBridge {
     private typealias DSGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias DSSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
-    private typealias DSHasALCFn = @convention(c) (CGDirectDisplayID) -> Bool
     private typealias DSGetALCFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Bool>) -> Int32
     private typealias DSBrightnessCallback = @convention(c) (
         UnsafeMutableRawPointer?,
@@ -39,7 +38,6 @@ enum PrivateDisplayBridge {
 
     private static let dsGet: DSGetBrightnessFn? = loadDisplayServicesSymbol("DisplayServicesGetBrightness", as: DSGetBrightnessFn.self)
     private static let dsSet: DSSetBrightnessFn? = loadDisplayServicesSymbol("DisplayServicesSetBrightness", as: DSSetBrightnessFn.self)
-    private static let dsHasALC: DSHasALCFn? = loadDisplayServicesSymbol("DisplayServicesHasAmbientLightCompensation", as: DSHasALCFn.self)
     private static let dsGetALC: DSGetALCFn? = loadDisplayServicesSymbol("DisplayServicesAmbientLightCompensationEnabled", as: DSGetALCFn.self)
     private static let dsRegisterBrightness: DSRegisterBrightnessFn? = loadDisplayServicesSymbol(
         "DisplayServicesRegisterForBrightnessChangeNotifications",
@@ -93,10 +91,6 @@ enum PrivateDisplayBridge {
         guard let dsSet else { return false }
         let clamped = max(0, min(1, value))
         return dsSet(displayID, clamped) == 0
-    }
-
-    static func hasBuiltinAutoBrightness(for displayID: CGDirectDisplayID) -> Bool {
-        dsHasALC?(displayID) ?? false
     }
 
     static func isBuiltinAutoBrightnessEnabled(for displayID: CGDirectDisplayID) -> Bool? {

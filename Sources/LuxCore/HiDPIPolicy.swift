@@ -140,11 +140,6 @@ public enum HiDPICapability: Equatable, Sendable {
         case .unsupported: return []
         }
     }
-
-    public var unsupportedReason: HiDPIUnsupportedReason? {
-        if case .unsupported(let reason) = self { return reason }
-        return nil
-    }
 }
 
 /// Current HiDPI snapshot for a managed display.
@@ -176,18 +171,6 @@ public struct HiDPIState: Equatable, Sendable {
         self.activePixelWidth = activePixelWidth
         self.activePixelHeight = activePixelHeight
         self.activeRefreshRate = activeRefreshRate
-    }
-
-    public static func disabled(_ reason: HiDPIUnsupportedReason) -> HiDPIState {
-        HiDPIState(
-            capability: .unsupported(reason),
-            isEnabled: false,
-            activeWidth: 0,
-            activeHeight: 0,
-            activePixelWidth: 0,
-            activePixelHeight: 0,
-            activeRefreshRate: 60
-        )
     }
 }
 

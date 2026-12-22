@@ -5,7 +5,6 @@ import SwiftUI
 @MainActor
 final class BrightnessHUDController {
     private var panel: NSPanel?
-    private var hostingView: NSHostingView<BrightnessHUDView>?
     private var hideTimer: Timer?
     private let state = HUDState()
 
@@ -112,7 +111,6 @@ final class BrightnessHUDController {
             panel.contentView = effect
         }
         self.panel = panel
-        self.hostingView = hosting
         return panel
     }
 }
