@@ -306,6 +306,11 @@ final class VirtualHiDPIHelperServer {
             added: flags.contains(.addFlag),
             removed: flags.contains(.removeFlag)
         )
+        // Remove the virtual display immediately after an unplug. If it stays online without its
+        // monitor, macOS can mirror or rescale the built-in display to match it.
+        if !isShuttingDown, !isSystemSleeping {
+            sessionManager.parkIfUnplugged(display)
+        }
         scheduleReconcile()
     }
 

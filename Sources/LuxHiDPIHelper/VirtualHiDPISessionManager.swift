@@ -258,6 +258,16 @@ final class VirtualHiDPISessionManager {
         if removed { recentlyRemovedIDs.insert(displayID) }
     }
 
+    /// Parks the session of `physicalID` if CoreGraphics reported its removal and it is offline.
+    func parkIfUnplugged(_ physicalID: CGDirectDisplayID) {
+        guard recentlyRemovedIDs.contains(physicalID),
+              sessionsByPhysical[physicalID] != nil,
+              !virtualOperationsInFlight.contains(physicalID) else { return }
+        let online = Set(Self.onlineDisplayIDs())
+        guard !online.isEmpty, !online.contains(physicalID) else { return }
+        parkSession(for: physicalID, onlineIDs: online)
+    }
+
     /// Parks sessions of unplugged monitors, then restores sessions of reconnected monitors.
     /// Returns `true` if a restore failed and the caller must try again.
     func reconcile() async -> Bool {
