@@ -2,37 +2,32 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import LuxCore
 
-/// Intercepts native macOS brightness keys (`F1`/`F2`, `F14`/`F15`) via a non-blocking `CGEventTap`.
-/// Events are consumed ONLY when the active monitor is an external display;
-/// otherwise they pass straight through to macOS so built-in Retina brightness stays 100% native.
+/// Intercepts native macOS brightness keys (`F1`/`F2`, `F14`/`F15`) via a `CGEventTap`.
+/// Events are consumed only when the active monitor is an external display; otherwise they pass
+/// through to macOS, which controls the built-in display.
 @MainActor
 final class BrightnessKeyTap: ObservableObject {
+    typealias KeyHandler = @MainActor (
+        _ target: BrightnessKeyRoute.Target,
+        _ direction: Int,
+        _ fine: Bool
+    ) -> Void
+
     @Published private(set) var hasAccessibilityPermission: Bool = false
     @Published private(set) var isTapActive: Bool = false
 
-    private let onBrightnessKey: @MainActor (_ direction: Int, _ fine: Bool) -> Bool
+    private let route: BrightnessKeyRoute
+    private let onBrightnessKey: KeyHandler
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var worker: KeyTapWorker?
     private var permissionTimer: Timer?
     private var permissionPollDeadline: Date?
     private var accessibilityObserver: NSObjectProtocol?
-    private var consumedMediaKeys = Set<Int>()
-    private var consumedVirtualKeys = Set<Int64>()
 
-    // Media key codes inside NX_SYSDEFINED subtype 8 events
-    private static let nxKeyBrightnessUp = 2
-    private static let nxKeyBrightnessDown = 3
-
-    // Virtual key codes sent by external Apple / USB keyboards:
-    // 144/145 = dedicated brightness up/down; 113/107 = F15/F14 (macOS default external brightness keys)
-    private static let vkBrightnessUp1: Int64 = 144
-    private static let vkBrightnessUp2: Int64 = 113
-    private static let vkBrightnessDown1: Int64 = 145
-    private static let vkBrightnessDown2: Int64 = 107
-
-    init(onBrightnessKey: @escaping @MainActor (_ direction: Int, _ fine: Bool) -> Bool) {
+    init(route: BrightnessKeyRoute, onBrightnessKey: @escaping KeyHandler) {
+        self.route = route
         self.onBrightnessKey = onBrightnessKey
         observeAccessibilityChanges()
         refreshPermissionAndStart()
@@ -55,7 +50,7 @@ final class BrightnessKeyTap: ObservableObject {
 
         if trusted {
             stopPermissionPolling()
-            if eventTap == nil {
+            if worker == nil {
                 startTap()
             }
         } else {
@@ -115,121 +110,103 @@ final class BrightnessKeyTap: ObservableObject {
     }
 
     private func startTap() {
-        let sysDefinedMask = CGEventMask(1) << 14 // NX_SYSDEFINED
-        let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
-        let keyUpMask = CGEventMask(1) << CGEventType.keyUp.rawValue
-        let mask = sysDefinedMask | keyDownMask | keyUpMask
+        let handler = onBrightnessKey
+        worker = KeyTapWorker(route: route) { target, direction, fine in
+            // The main queue keeps the order of the key presses.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    handler(target, direction, fine)
+                }
+            }
+        }
+        if worker == nil {
+            LuxLog.input.error("Cannot create the brightness key event tap")
+        }
+        let isActive = worker != nil
+        if isTapActive != isActive { isTapActive = isActive }
+    }
 
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+    private func stopTap() {
+        worker?.stop()
+        worker = nil
+        if isTapActive { isTapActive = false }
+    }
+}
+
+/// Runs the event tap on its own thread. Every key press on the Mac waits for this tap, so it must
+/// never wait for the main thread.
+private final class KeyTapWorker: @unchecked Sendable {
+    typealias PressHandler = @Sendable (BrightnessKeyRoute.Target, _ direction: Int, _ fine: Bool) -> Void
+
+    private let route: BrightnessKeyRoute
+    private let onPress: PressHandler
+    /// Set once in `init`, before the thread starts.
+    private var tap: CFMachPort?
+    /// Used only on the tap thread.
+    private var consumedKeys: Set<Int64> = []
+
+    init?(route: BrightnessKeyRoute, onPress: @escaping PressHandler) {
+        self.route = route
+        self.onPress = onPress
+
+        let mask = CGEventMask(1) << BrightnessKeyDecoder.systemDefinedEventType
+            | CGEventMask(1) << CGEventType.keyDown.rawValue
+            | CGEventMask(1) << CGEventType.keyUp.rawValue
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: brightnessTapCallback,
-            userInfo: userInfo
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            if isTapActive { isTapActive = false }
-            return
+            return nil
         }
+        self.tap = tap
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        // The thread retains `self` until its run loop ends, so the callback pointer stays valid.
+        let thread = Thread { [self] in run() }
+        thread.name = "com.phalla.lux.key-tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    /// Invalidating the port removes the only run loop source, which ends the run loop.
+    func stop() {
+        guard let tap else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+    }
+
+    private func run() {
+        guard let tap, let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.eventTap = tap
-        self.runLoopSource = source
-        if !isTapActive { isTapActive = true }
+        CFRunLoopRun()
     }
 
-    private func stopTap() {
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            eventTap = nil
-        }
-        if isTapActive { isTapActive = false }
-    }
-
-    fileprivate func shouldConsumeEvent(type: CGEventType, event: CGEvent) -> Bool {
+    fileprivate func shouldConsume(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            if let tap, CFMachPortIsValid(tap) {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return false
         }
 
-        // Fast path for normal typing: check virtual key code with zero allocations or hashing.
-        if type == .keyDown || type == .keyUp {
-            let vk = event.getIntegerValueField(.keyboardEventKeycode)
-            let isUp = (vk == Self.vkBrightnessUp1 || vk == Self.vkBrightnessUp2)
-            let isDown = (vk == Self.vkBrightnessDown1 || vk == Self.vkBrightnessDown2)
-            guard isUp || isDown else {
-                return false
-            }
-
-            if type == .keyDown {
-                let flags = event.flags
-                // Avoid hijacking custom Command/Control shortcuts mapped to F14/F15
-                if !flags.intersection([.maskCommand, .maskControl]).isEmpty {
-                    return false
-                }
-                let isFine = flags.contains([.maskAlternate, .maskShift])
-                let direction = isUp ? 1 : -1
-                if onBrightnessKey(direction, isFine) {
-                    consumedVirtualKeys.insert(vk)
-                    return true
-                }
-            } else if consumedVirtualKeys.remove(vk) != nil {
-                return true
-            }
+        switch BrightnessKeyDecoder.decode(type: type, event: event) {
+        case .press(let key, let direction, let fine):
+            guard let target = route.resolve() else { return false }
+            onPress(target, direction, fine)
+            guard !target.isBuiltin else { return false }
+            consumedKeys.insert(key)
+            return true
+        case .release(let key):
+            // Consume the release only if the press was consumed.
+            return consumedKeys.remove(key) != nil
+        case nil:
             return false
         }
-
-        // Standard MacBook & Apple keyboard media brightness keys (NX_SYSDEFINED, subtype 8)
-        if type.rawValue == 14 {
-            guard let nsEvent = NSEvent(cgEvent: event),
-                  nsEvent.type == .systemDefined,
-                  nsEvent.subtype.rawValue == 8 else {
-                return false
-            }
-
-            let data1 = nsEvent.data1
-            let keyCode = (data1 & 0xFFFF0000) >> 16
-            guard keyCode == Self.nxKeyBrightnessUp || keyCode == Self.nxKeyBrightnessDown else {
-                return false
-            }
-
-            let keyFlags = data1 & 0x0000FFFF
-            let keyState = (keyFlags & 0xFF00) >> 8
-
-            // Key down (0x0A) or repeat
-            if keyState == 0x0A {
-                let isFine = event.flags.contains([.maskAlternate, .maskShift])
-                let direction = keyCode == Self.nxKeyBrightnessUp ? 1 : -1
-                if onBrightnessKey(direction, isFine) {
-                    consumedMediaKeys.insert(keyCode)
-                    return true
-                }
-                return false
-            }
-
-            // Key up (0x0B): consume matching key-up if we consumed key-down
-            if keyState == 0x0B, consumedMediaKeys.remove(keyCode) != nil {
-                return true
-            }
-        }
-
-        return false
     }
-}
-
-private struct SendableEventBox: @unchecked Sendable {
-    let event: CGEvent
 }
 
 private func brightnessTapCallback(
@@ -239,11 +216,6 @@ private func brightnessTapCallback(
     _ userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
     guard let userInfo else { return Unmanaged.passUnretained(event) }
-    let tap = Unmanaged<BrightnessKeyTap>.fromOpaque(userInfo).takeUnretainedValue()
-    let box = SendableEventBox(event: event)
-    // Safe: the run loop source is registered on CFRunLoopGetMain(), so callbacks execute on the main thread.
-    let consumed = MainActor.assumeIsolated {
-        tap.shouldConsumeEvent(type: type, event: box.event)
-    }
-    return consumed ? nil : Unmanaged.passUnretained(event)
+    let worker = Unmanaged<KeyTapWorker>.fromOpaque(userInfo).takeUnretainedValue()
+    return worker.shouldConsume(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
 }

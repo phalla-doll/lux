@@ -23,13 +23,10 @@ struct LuxEntry {
 
     @MainActor
     private static func runDiagnosticCheck() {
-        var count: UInt32 = 0
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else {
+        guard let rawOnlineIDs = DisplaySystem.onlineDisplayIDs() else {
             fputs("Failed to query displays\n", stderr)
             exit(1)
         }
-        let rawOnlineIDs = Array(ids.prefix(Int(count)))
         let hiDPIController = HiDPIController()
         hiDPIController.syncWithHelperSync()
         let onlineIDs = rawOnlineIDs.filter { !hiDPIController.isOwnedVirtualDisplay($0) }
@@ -99,8 +96,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.appInstanceLock = lock
 
         let manager = DisplayManager()
-        let tap = BrightnessKeyTap { [weak manager] direction, fine in
-            manager?.handleBrightnessKey(direction: direction, fine: fine) ?? false
+        let tap = BrightnessKeyTap(route: manager.keyRoute) { [weak manager] target, direction, fine in
+            manager?.handleBrightnessKey(target: target, direction: direction, fine: fine)
         }
 
         self.displayManager = manager

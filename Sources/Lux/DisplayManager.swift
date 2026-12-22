@@ -41,13 +41,16 @@ struct ManagedDisplay: Identifiable, Equatable {
 
 @MainActor
 final class DisplayManager: ObservableObject {
-    @Published private(set) var displays: [ManagedDisplay] = []
+    @Published private(set) var displays: [ManagedDisplay] = [] {
+        didSet { publishKeyRoute() }
+    }
     @Published private(set) var activeDisplayID: CGDirectDisplayID?
     @Published private(set) var builtinAutoBrightnessEnabled: Bool = true
     @Published private(set) var currentArrangementPlacement: DisplayPlacement?
     @Published var activeMode: ActiveMonitorMode {
         didSet {
             UserDefaults.standard.set(activeMode.rawValue, forKey: Self.modeDefaultsKey)
+            publishKeyRoute()
             refreshActiveDisplay()
         }
     }
@@ -89,6 +92,9 @@ final class DisplayManager: ObservableObject {
     private static let autoBrightnessOffsetsDefaultsKey = "lux.softwareAutoBrightnessOffsets"
     private static let syncThrottleInterval: TimeInterval = 0.08
 
+    /// Read by the event tap thread to select the display for each brightness key press.
+    let keyRoute = BrightnessKeyRoute()
+
     private var ddcServices: [CGDirectDisplayID: DDCService] = [:]
     private var writeGeneration: [CGDirectDisplayID: UInt64] = [:]
     private var inFlightDDCProbes: Set<CGDirectDisplayID> = []
@@ -119,6 +125,9 @@ final class DisplayManager: ObservableObject {
         self.syncExternalAutoBrightness = UserDefaults.standard.bool(forKey: Self.autoBrightnessSyncDefaultsKey)
         let savedOffsets = UserDefaults.standard.dictionary(forKey: Self.autoBrightnessOffsetsDefaultsKey) as? [String: Double] ?? [:]
         self.offsetStore = AutoBrightnessOffsetStore(offsets: savedOffsets)
+        hiDPIController.onSessionsChanged = { [weak self] in
+            self?.publishKeyRoute()
+        }
         setupObservers()
     }
 
@@ -592,29 +601,20 @@ final class DisplayManager: ObservableObject {
     // MARK: - Active Monitor Resolution
 
     func resolveActiveDisplayID() -> CGDirectDisplayID? {
-        if displays.count == 1 {
-            return displays[0].id
-        }
-        if activeMode == .window, let winDisplay = focusedWindowDisplayID() {
-            return winDisplay
-        }
-        return mouseDisplayID() ?? CGMainDisplayID()
+        keyRoute.resolve()?.displayID
     }
 
-    private func mouseDisplayID() -> CGDirectDisplayID? {
-        let mouse = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
-            return hiDPIController.physicalDisplayID(for: screen.displayID)
-        }
-        let closest = NSScreen.screens.min { a, b in
-            BrightnessMath.distanceSquared(from: mouse, to: a.frame)
-                < BrightnessMath.distanceSquared(from: mouse, to: b.frame)
-        }
-        return closest.map { hiDPIController.physicalDisplayID(for: $0.displayID) }
-    }
-
-    private func focusedWindowDisplayID() -> CGDirectDisplayID? {
-        focusedWindowDisplayIDCache
+    private func publishKeyRoute() {
+        keyRoute.publish(
+            targets: displays.map {
+                BrightnessKeyRoute.Target(
+                    displayID: $0.id,
+                    screenID: hiDPIController.screenDisplayID(for: $0.id),
+                    isBuiltin: $0.isBuiltin
+                )
+            },
+            focusedDisplayID: activeMode == .window ? focusedWindowDisplayIDCache : nil
+        )
     }
 
     /// Resolves the focused window's display asynchronously so AX IPC never blocks the key event tap.
@@ -630,6 +630,7 @@ final class DisplayManager: ObservableObject {
                 self.focusedWindowDisplayIDCache = rawDisplayID.map {
                     self.hiDPIController.physicalDisplayID(for: $0)
                 }
+                self.publishKeyRoute()
                 let resolved = self.resolveActiveDisplayID()
                 if self.activeDisplayID != resolved {
                     self.activeDisplayID = resolved
@@ -693,27 +694,22 @@ final class DisplayManager: ObservableObject {
 
     // MARK: - Brightness Control
 
-    /// Handles a native brightness key press. Returns `true` if Lux handled and consumed the event
-    /// (active monitor is an external monitor), or `false` to pass through to macOS (built-in display).
-    func handleBrightnessKey(direction: Int, fine: Bool) -> Bool {
-        guard let targetID = refreshActiveDisplay(),
-              let idx = displays.firstIndex(where: { $0.id == targetID }) else {
-            return false
-        }
-
-        let target = displays[idx]
-
-        // Let macOS handle the built-in Retina display natively (native OSD, XDR curve, auto-brightness).
+    /// Handles a brightness key press for the display that the event tap selected. macOS handles
+    /// the built-in display, so Lux only reads the new level.
+    func handleBrightnessKey(target: BrightnessKeyRoute.Target, direction: Int, fine: Bool) {
+        refreshActiveDisplay()
         if target.isBuiltin {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.refreshBuiltinBrightness()
             }
-            return false
+            return
         }
+        guard let idx = displays.firstIndex(where: { $0.id == target.displayID }) else { return }
+        let display = displays[idx]
 
         let nextValue = BrightnessMath.steppedBrightness(
-            current: target.brightness,
-            max: target.maxBrightness,
+            current: display.brightness,
+            max: display.maxBrightness,
             direction: direction,
             fine: fine
         )
@@ -721,15 +717,14 @@ final class DisplayManager: ObservableObject {
         applyExternalBrightness(nextValue, at: idx)
         recordManualExternalOffset(at: idx)
 
-        let screenID = hiDPIController.screenDisplayID(for: target.id)
-        let screen = NSScreen.screens.first(where: { $0.displayID == screenID || $0.displayID == target.id })
+        let screenID = hiDPIController.screenDisplayID(for: display.id)
+        let screen = NSScreen.screens.first(where: { $0.displayID == screenID || $0.displayID == display.id })
         hud.show(
-            displayName: target.name,
+            displayName: display.name,
             normalizedValue: displays[idx].normalizedBrightness,
             percentage: displays[idx].percentage,
             on: screen
         )
-        return true
     }
 
     /// Sets brightness from the menu bar slider (supports built-in, hardware DDC, and software gamma fallback).

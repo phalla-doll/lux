@@ -33,6 +33,9 @@ final class HiDPIController {
     private var sessionGeneration: UInt64 = 0
     private var helperPID: Int32?
 
+    /// Invoked after the map of physical to virtual displays changes.
+    var onSessionsChanged: (() -> Void)?
+
     // MARK: - Virtual Display Mapping Helpers
 
     func isOwnedVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
@@ -87,13 +90,15 @@ final class HiDPIController {
         } else {
             retiredVirtualDisplayIDs.removeAll()
         }
-        if nextByPhysical != sessionsByPhysical {
+        let didChange = nextByPhysical != sessionsByPhysical
+        if didChange {
             for id in Set(sessionsByPhysical.keys).union(nextByPhysical.keys) {
                 inspectionCache.removeValue(forKey: id)
             }
         }
         sessionsByPhysical = nextByPhysical
         physicalByVirtual = nextByVirtual
+        if didChange { onSessionsChanged?() }
     }
 
     // MARK: - Inspection
@@ -436,6 +441,7 @@ final class HiDPIController {
             }
             invalidateInspectionCache(for: physicalID)
         }
+        onSessionsChanged?()
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
         let onlineArray = Array(onlineIDs)
