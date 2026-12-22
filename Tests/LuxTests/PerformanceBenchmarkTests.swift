@@ -5,13 +5,19 @@ import Testing
 /// Lightweight regression guards for the pure hot paths called during key presses and refresh.
 @Suite("PerformanceBenchmarks")
 struct PerformanceBenchmarkTests {
+    /// Best of several runs, so other work on the machine does not fail the test. The budgets are
+    /// about 5 to 10 times the debug-build time on Apple Silicon.
+    private func bestTime(_ work: () -> Void) -> Duration {
+        let clock = ContinuousClock()
+        return (0..<5).map { _ in clock.measure(work) }.min()!
+    }
+
     @Test("DDC packet hot path stays within budget")
     func ddcPacketHotPath() {
         let iterations = 5_000
-        let clock = ContinuousClock()
         var checksumSink: UInt8 = 0
 
-        let elapsed = clock.measure {
+        let elapsed = bestTime {
             for i in 0..<iterations {
                 DDCPacket.withSetVCPPacket(code: DDCPacket.vcpBrightness, value: UInt16(i % 101)) { buf in
                     checksumSink ^= buf[5]
@@ -22,7 +28,7 @@ struct PerformanceBenchmarkTests {
             }
         }
         _ = checksumSink
-        #expect(elapsed < .seconds(2))
+        #expect(elapsed < .milliseconds(20))
     }
 
     @Test("HiDPI policy evaluation stays within budget")
@@ -33,10 +39,9 @@ struct PerformanceBenchmarkTests {
             DisplayModeDescriptor(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60, isNative: true),
             DisplayModeDescriptor(width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60, isNative: true)
         ]
-        let clock = ContinuousClock()
         let iterations = 2_000
 
-        let elapsed = clock.measure {
+        let elapsed = bestTime {
             for _ in 0..<iterations {
                 _ = HiDPIPolicy.generateVirtualHiDPIPresets(
                     nativeWidth: 2560,
@@ -55,7 +60,7 @@ struct PerformanceBenchmarkTests {
                 )
             }
         }
-        #expect(elapsed < .seconds(2))
+        #expect(elapsed < .milliseconds(200))
     }
 
     @Test("Display arrangement geometry stays within budget")
@@ -65,11 +70,10 @@ struct PerformanceBenchmarkTests {
             DisplayArrangementFrame(key: "e1", x: 1800, y: 0, width: 1920, height: 1080),
             DisplayArrangementFrame(key: "e2", x: 3720, y: 0, width: 1440, height: 900)
         ]
-        let clock = ContinuousClock()
         let iterations = 10_000
         var sink = 0
 
-        let elapsed = clock.measure {
+        let elapsed = bestTime {
             for _ in 0..<iterations {
                 for placement in DisplayPlacement.allCases {
                     sink += DisplayArrangementPolicy.targetOrigins(
@@ -85,6 +89,6 @@ struct PerformanceBenchmarkTests {
             }
         }
         _ = sink
-        #expect(elapsed < .seconds(2))
+        #expect(elapsed < .milliseconds(500))
     }
 }
