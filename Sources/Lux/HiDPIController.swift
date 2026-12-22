@@ -542,7 +542,7 @@ final class HiDPIController {
 
         let previousVirtualID = sessionsByPhysical[physicalID]?.virtualID
         let captureSourceID = previousVirtualID ?? physicalID
-        let windowsToRestore = WindowRelocationController.captureWindows(on: captureSourceID)
+        let windowsToRestore = await WindowRelocationController.captureWindows(on: captureSourceID)
 
         let (success, status) = await VirtualHiDPIHelperClient.enable(
             physicalID: physicalID,
@@ -563,7 +563,7 @@ final class HiDPIController {
             // Let WindowServer commit the mirror switch before moving captured windows onto the
             // new virtual master (skipped on in-place mode switches where virtualID is unchanged).
             try? await Task.sleep(nanoseconds: 200_000_000)
-            WindowRelocationController.relocate(windowsToRestore, to: newVirtualID)
+            await WindowRelocationController.relocate(windowsToRestore, to: newVirtualID)
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
 
@@ -590,7 +590,7 @@ final class HiDPIController {
             let (unmirrored, _) = await VirtualHiDPIHelperClient.unmirror(physicalID: physicalID)
             if unmirrored {
                 try? await Task.sleep(nanoseconds: 200_000_000)
-                WindowRelocationController.relocateWindows(from: virtualID, to: physicalID)
+                await WindowRelocationController.relocateWindows(from: virtualID, to: physicalID)
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }

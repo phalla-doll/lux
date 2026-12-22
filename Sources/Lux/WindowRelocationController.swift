@@ -10,26 +10,36 @@ import Foundation
 /// those transitions while the external monitor stays attached, so windows are captured before the
 /// transition and moved to the surviving external panel with the Accessibility API. Without
 /// Accessibility trust these calls are no-ops and macOS's default behavior applies.
-@MainActor
+///
+/// Accessibility calls wait for other apps, so all work runs on a serial background queue.
 enum WindowRelocationController {
     private struct WindowCandidate {
         let pid: pid_t
         let bounds: CGRect
     }
 
-    struct WindowSnapshot {
+    private static let queue = DispatchQueue(label: "com.phalla.lux.window-relocation", qos: .userInitiated)
+
+    /// `AXUIElement` is an immutable, thread-safe reference.
+    struct WindowSnapshot: @unchecked Sendable {
         let element: AXUIElement
         let frame: CGRect
     }
 
-    struct RelocationBatch {
+    struct RelocationBatch: Sendable {
         let sourceBounds: CGRect
         let windows: [WindowSnapshot]
     }
 
     /// Captures the Accessibility window elements currently sitting on `displayID` together with
     /// their frames, so they can be moved after a display configuration change.
-    static func captureWindows(on displayID: CGDirectDisplayID) -> RelocationBatch? {
+    static func captureWindows(on displayID: CGDirectDisplayID) async -> RelocationBatch? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: captureWindowsBlocking(on: displayID)) }
+        }
+    }
+
+    private static func captureWindowsBlocking(on displayID: CGDirectDisplayID) -> RelocationBatch? {
         guard displayID != 0, AXIsProcessTrusted() else { return nil }
 
         let sourceBounds = CGDisplayBounds(displayID)
@@ -47,12 +57,15 @@ enum WindowRelocationController {
         var snapshots: [WindowSnapshot] = []
         for (pid, windowBounds) in boundsByPID {
             guard let axWindows = axWindows(for: pid) else { continue }
+            // Read each frame once. Each read is a round trip to the app.
+            var available = axWindows.compactMap { window in
+                axFrame(of: window).map { WindowSnapshot(element: window, frame: $0) }
+            }
             for targetBounds in windowBounds {
-                guard let axWindow = bestMatchingAXWindow(in: axWindows, targetBounds: targetBounds),
-                      !isFullScreen(axWindow) else {
-                    continue
-                }
-                snapshots.append(WindowSnapshot(element: axWindow, frame: targetBounds))
+                guard let index = bestMatch(in: available, targetBounds: targetBounds) else { continue }
+                let match = available.remove(at: index)
+                guard !isFullScreen(match.element) else { continue }
+                snapshots.append(WindowSnapshot(element: match.element, frame: targetBounds))
             }
         }
         guard !snapshots.isEmpty else { return nil }
@@ -61,7 +74,16 @@ enum WindowRelocationController {
 
     /// Moves a previously captured batch of windows onto `displayID`, preserving each window's
     /// relative position within the source and destination displays.
-    static func relocate(_ batch: RelocationBatch, to displayID: CGDirectDisplayID) {
+    static func relocate(_ batch: RelocationBatch, to displayID: CGDirectDisplayID) async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                relocateBlocking(batch, to: displayID)
+                continuation.resume()
+            }
+        }
+    }
+
+    private static func relocateBlocking(_ batch: RelocationBatch, to displayID: CGDirectDisplayID) {
         guard displayID != 0,
               AXIsProcessTrusted(),
               !batch.windows.isEmpty else {
@@ -92,12 +114,12 @@ enum WindowRelocationController {
     static func relocateWindows(
         from sourceDisplayID: CGDirectDisplayID,
         to destinationDisplayID: CGDirectDisplayID
-    ) {
+    ) async {
         guard sourceDisplayID != destinationDisplayID,
-              let batch = captureWindows(on: sourceDisplayID) else {
+              let batch = await captureWindows(on: sourceDisplayID) else {
             return
         }
-        relocate(batch, to: destinationDisplayID)
+        await relocate(batch, to: destinationDisplayID)
     }
 
     private static func axWindows(for pid: pid_t) -> [AXUIElement]? {
@@ -158,25 +180,18 @@ enum WindowRelocationController {
         return candidates
     }
 
-    private static func bestMatchingAXWindow(
-        in axWindows: [AXUIElement],
-        targetBounds: CGRect
-    ) -> AXUIElement? {
-        var bestWindow: AXUIElement?
-        var bestScore = CGFloat.greatestFiniteMagnitude
-        for axWindow in axWindows {
-            guard let frame = axFrame(of: axWindow) else { continue }
-            let score = abs(frame.minX - targetBounds.minX)
+    private static func bestMatch(in windows: [WindowSnapshot], targetBounds: CGRect) -> Int? {
+        func score(_ frame: CGRect) -> CGFloat {
+            abs(frame.minX - targetBounds.minX)
                 + abs(frame.minY - targetBounds.minY)
                 + abs(frame.width - targetBounds.width)
                 + abs(frame.height - targetBounds.height)
-            if score < bestScore {
-                bestScore = score
-                bestWindow = axWindow
-            }
+        }
+        guard let best = windows.indices.min(by: { score(windows[$0].frame) < score(windows[$1].frame) }) else {
+            return nil
         }
         // Accessibility and WindowServer frames may differ slightly (e.g. shadows/title bars).
-        return bestScore <= 32 ? bestWindow : nil
+        return score(windows[best].frame) <= 32 ? best : nil
     }
 
     private static func axFrame(of window: AXUIElement) -> CGRect? {
