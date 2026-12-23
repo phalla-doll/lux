@@ -319,6 +319,7 @@ private struct DisplayRow: View {
     @State private var sliderValue: Double
     @State private var lastSentBrightness: Int
     @State private var isDragging = false
+    @State private var isHovered = false
 
     init(
         display: ManagedDisplay,
@@ -414,7 +415,7 @@ private struct DisplayRow: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 16, alignment: .center)
 
-                Slider(
+                BrightnessSlider(
                     value: Binding(
                         get: { sliderValue },
                         set: { newValue in
@@ -426,12 +427,10 @@ private struct DisplayRow: View {
                             }
                         }
                     ),
-                    in: 0...Double(max(1, display.maxBrightness)),
-                    onEditingChanged: { editing in
-                        isDragging = editing
-                    }
+                    range: 0...Double(max(1, display.maxBrightness)),
+                    isThumbVisible: isHovered || isDragging,
+                    isDragging: $isDragging
                 )
-                .tint(.primary)
                 .accessibilityLabel("\(display.name) brightness")
                 .accessibilityValue("\(display.percentage) percent")
             }
@@ -459,6 +458,14 @@ private struct DisplayRow: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(isActive ? 0.11 : 0.055), lineWidth: 0.5)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onDisappear {
+            isHovered = false
+            isDragging = false
+        }
     }
 
     @ViewBuilder
