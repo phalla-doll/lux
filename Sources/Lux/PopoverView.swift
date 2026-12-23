@@ -68,8 +68,15 @@ struct PopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         .frame(width: 328)
+        .overlay {
+            if #unavailable(macOS 26.0) {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .onAppear {
             keyTap.refreshPermissionAndStart()
             loginItemStatus = SMAppService.mainApp.status
@@ -152,15 +159,25 @@ struct PopoverView: View {
 
                 Spacer()
 
-                Picker("Active monitor", selection: $displayManager.activeMode) {
+                HStack(spacing: 2) {
                     ForEach(ActiveMonitorMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        ModeSegmentButton(
+                            title: mode.rawValue,
+                            isSelected: displayManager.activeMode == mode,
+                            action: { displayManager.activeMode = mode }
+                        )
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
+                .padding(2)
                 .frame(width: 136)
+                .background(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(Color.primary.opacity(0.065))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                )
             }
             .frame(minHeight: 22)
 
@@ -765,6 +782,44 @@ private final class HiDPIMenuCoordinator: NSObject {
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {
         actions[sender.tag]?()
+    }
+}
+
+private struct ModeSegmentButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(foregroundColor)
+                .frame(maxWidth: .infinity)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .fill(Color.primary.opacity(isSelected ? 0.14 : (isHovered ? 0.07 : 0)))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(isSelected ? 0.14 : 0), lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("Active monitor \(title.lowercased())")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var foregroundColor: Color {
+        if isSelected {
+            return .primary
+        }
+        return isHovered ? .primary.opacity(0.85) : .secondary
     }
 }
 
