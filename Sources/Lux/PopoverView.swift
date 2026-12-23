@@ -492,6 +492,119 @@ private struct DisplayRow: View {
     }
 }
 
+/// Clean brightness slider that hides its pill thumb until the parent display card is hovered or dragged.
+private struct BrightnessSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let isThumbVisible: Bool
+    @Binding var isDragging: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let trackHeight: CGFloat = 4.5
+    private let thumbWidth: CGFloat = 20
+    private let thumbHeight: CGFloat = 13
+
+    private var fraction: Double {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return min(max((value - range.lowerBound) / span, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let fillWidth = width * fraction
+            let thumbOffsetX = max(0, width - thumbWidth) * fraction
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                    .overlay(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.95 : 0.85))
+                            .frame(width: max(trackHeight, fillWidth), height: trackHeight)
+                            .offset(x: fillWidth < trackHeight ? fillWidth - trackHeight : 0)
+                            .opacity(fillWidth > 0 ? 1 : 0)
+                    }
+                    .clipShape(Capsule())
+                    .frame(height: trackHeight)
+                    .allowsHitTesting(false)
+
+                Capsule()
+                    .fill(Color.white)
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.22),
+                        radius: isDragging ? 2.5 : 1.5,
+                        x: 0,
+                        y: 1
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                Color.black.opacity(colorScheme == .dark ? 0.14 : 0.16),
+                                lineWidth: 0.5
+                            )
+                    )
+                    .frame(width: thumbWidth, height: thumbHeight)
+                    .scaleEffect(isThumbVisible ? (isDragging ? 1.05 : 1.0) : 0.72)
+                    .opacity(isThumbVisible ? 1 : 0)
+                    .animation(.easeOut(duration: 0.15), value: isThumbVisible)
+                    .animation(.easeOut(duration: 0.1), value: isDragging)
+                    .offset(x: thumbOffsetX)
+                    .allowsHitTesting(false)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        if !isDragging {
+                            isDragging = true
+                        }
+                        updateValue(at: gesture.location.x, width: width)
+                    }
+                    .onEnded { gesture in
+                        updateValue(at: gesture.location.x, width: width)
+                        if isDragging {
+                            isDragging = false
+                        }
+                    }
+            )
+        }
+        .frame(height: 18)
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAdjustableAction { direction in
+            let span = range.upperBound - range.lowerBound
+            guard span > 0 else { return }
+            let step = max(1, (span / 16).rounded())
+            switch direction {
+            case .increment:
+                value = min(range.upperBound, value + step)
+            case .decrement:
+                value = max(range.lowerBound, value - step)
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func updateValue(at x: CGFloat, width: CGFloat) {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return }
+        let usableWidth = max(1, width - thumbWidth)
+        let newFraction = min(max((x - thumbWidth / 2) / usableWidth, 0), 1)
+        let newValue = range.lowerBound + newFraction * span
+        guard newValue != value else { return }
+        value = newValue
+    }
+}
+
 /// Minimal inline button that presents a native AppKit `NSMenu` directly below the control.
 /// Avoids SwiftUI `Menu` stripping custom typography/backgrounds and misplacing the chevron on macOS.
 private struct HiDPIMenuPill: View {
