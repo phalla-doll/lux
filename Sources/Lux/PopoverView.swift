@@ -160,7 +160,7 @@ struct PopoverView: View {
 
             Spacer()
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 ForEach(DisplayPlacement.allCases) { placement in
                     ArrangementButton(
                         placement: placement,
@@ -169,6 +169,16 @@ struct PopoverView: View {
                     )
                 }
             }
+            .padding(2)
+            .frame(width: 136)
+            .background(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(Color.primary.opacity(0.065))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
         }
         .padding(.horizontal, 2)
     }
@@ -664,22 +674,42 @@ private struct ArrangementButton: View {
     var body: some View {
         Button(action: action) {
             ArrangementGlyph(placement: placement)
-                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                .frame(width: 30, height: 22)
+                .foregroundStyle(foregroundColor)
+                .frame(maxWidth: .infinity)
+                .frame(height: 22)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(isSelected ? 0.14 : (isHovered ? 0.08 : 0)))
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .fill(Color.primary.opacity(isSelected ? 0.14 : (isHovered ? 0.07 : 0)))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(isSelected ? 0.16 : 0), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(isSelected ? 0.14 : 0), lineWidth: 0.5)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Place external display \(placement.displayName.lowercased()) of built-in")
+        .help(helpText)
         .accessibilityLabel("Arrange external display \(placement.displayName.lowercased())")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var foregroundColor: Color {
+        if isSelected {
+            return .primary
+        }
+        return isHovered ? .primary.opacity(0.85) : .secondary
+    }
+
+    private var helpText: String {
+        switch placement {
+        case .left:
+            return "Place external display to the left of built-in"
+        case .right:
+            return "Place external display to the right of built-in"
+        case .above:
+            return "Place external display above built-in"
+        }
     }
 }
 
@@ -688,44 +718,142 @@ private struct ArrangementGlyph: View {
 
     var body: some View {
         Canvas { context, size in
-            let mainSize = CGSize(width: 9, height: 6.5)
-            let externalSize = CGSize(width: 7.5, height: 5.5)
-            let gap: CGFloat = 1
-            let isHorizontal = placement == .left || placement == .right
-            let totalWidth = isHorizontal ? externalSize.width + gap + mainSize.width : max(mainSize.width, externalSize.width)
-            let totalHeight = isHorizontal ? mainSize.height : externalSize.height + gap + mainSize.height
-            let originX = (size.width - totalWidth) / 2
-            let originY = (size.height - totalHeight) / 2
+            let strokeWidth: CGFloat = 1.2
+            let isAbove = placement == .above
 
-            let mainRect: CGRect
+            // External monitor: larger hollow outlined display + pedestal stand (matches `display` row icon).
+            let externalWidth: CGFloat = 12.5
+            let externalHeight: CGFloat = isAbove ? 6.6 : 7.8
+            let standHeight: CGFloat = isAbove ? 1.7 : 1.9
+            let externalTotalHeight = externalHeight + standHeight
+
+            // Built-in MacBook: solid filled screen + flush wider base deck (matches filled `laptopcomputer` row icon).
+            let laptopScreenWidth: CGFloat = 7.6
+            let laptopScreenHeight: CGFloat = isAbove ? 4.8 : 5.2
+            let laptopBaseWidth: CGFloat = 10.6
+            let laptopBaseHeight: CGFloat = 1.25
+            let laptopOverlap: CGFloat = 0.35
+            let laptopTotalHeight = laptopScreenHeight + laptopBaseHeight - laptopOverlap
+
+            let horizontalGap: CGFloat = 2.5
+            let verticalGap: CGFloat = 1.7
+
+            let totalWidth = isAbove
+                ? max(externalWidth, laptopBaseWidth)
+                : externalWidth + horizontalGap + laptopBaseWidth
+            let totalHeight = isAbove
+                ? externalTotalHeight + verticalGap + laptopTotalHeight
+                : externalTotalHeight
+
+            let originX = snap((size.width - totalWidth) / 2)
+            let originY = snap((size.height - totalHeight) / 2)
+
             let externalRect: CGRect
+            let laptopScreenRect: CGRect
+            let laptopBaseRect: CGRect
+
             switch placement {
-            case .left:
-                externalRect = CGRect(x: originX, y: originY + (totalHeight - externalSize.height) / 2,
-                                      width: externalSize.width, height: externalSize.height)
-                mainRect = CGRect(x: originX + externalSize.width + gap, y: originY,
-                                  width: mainSize.width, height: mainSize.height)
-            case .right:
-                mainRect = CGRect(x: originX, y: originY, width: mainSize.width, height: mainSize.height)
-                externalRect = CGRect(x: originX + mainSize.width + gap, y: originY + (totalHeight - externalSize.height) / 2,
-                                      width: externalSize.width, height: externalSize.height)
+            case .left, .right:
+                let externalX = placement == .left
+                    ? originX
+                    : snap(originX + laptopBaseWidth + horizontalGap)
+                let laptopCenterX = placement == .left
+                    ? snap(originX + externalWidth + horizontalGap + laptopBaseWidth / 2)
+                    : snap(originX + laptopBaseWidth / 2)
+                let baselineY = originY + externalTotalHeight
+
+                externalRect = CGRect(x: externalX, y: originY, width: externalWidth, height: externalHeight)
+                laptopBaseRect = CGRect(
+                    x: snap(laptopCenterX - laptopBaseWidth / 2),
+                    y: snap(baselineY - laptopBaseHeight),
+                    width: laptopBaseWidth,
+                    height: laptopBaseHeight
+                )
+                laptopScreenRect = CGRect(
+                    x: snap(laptopCenterX - laptopScreenWidth / 2),
+                    y: snap(laptopBaseRect.minY - laptopScreenHeight + laptopOverlap),
+                    width: laptopScreenWidth,
+                    height: laptopScreenHeight
+                )
             case .above:
-                externalRect = CGRect(x: originX + (totalWidth - externalSize.width) / 2, y: originY,
-                                      width: externalSize.width, height: externalSize.height)
-                mainRect = CGRect(x: originX + (totalWidth - mainSize.width) / 2, y: originY + externalSize.height + gap,
-                                  width: mainSize.width, height: mainSize.height)
+                let centerX = snap(size.width / 2)
+                externalRect = CGRect(
+                    x: snap(centerX - externalWidth / 2),
+                    y: originY,
+                    width: externalWidth,
+                    height: externalHeight
+                )
+                laptopScreenRect = CGRect(
+                    x: snap(centerX - laptopScreenWidth / 2),
+                    y: snap(externalRect.maxY + standHeight + verticalGap),
+                    width: laptopScreenWidth,
+                    height: laptopScreenHeight
+                )
+                laptopBaseRect = CGRect(
+                    x: snap(centerX - laptopBaseWidth / 2),
+                    y: snap(laptopScreenRect.maxY - laptopOverlap),
+                    width: laptopBaseWidth,
+                    height: laptopBaseHeight
+                )
             }
 
-            context.stroke(
-                Path(roundedRect: mainRect, cornerRadius: 1.5),
-                with: .foreground,
-                lineWidth: 1.2
+            // External monitor: hollow outlined bezel + single-fill pedestal stand (no overlapping alpha seams).
+            let externalBezel = Path(
+                roundedRect: externalRect.insetBy(dx: strokeWidth / 2, dy: strokeWidth / 2),
+                cornerRadius: 1.5,
+                style: .continuous
             )
-            context.fill(
-                Path(roundedRect: externalRect, cornerRadius: 1.5),
-                with: .foreground
+            context.stroke(externalBezel, with: .foreground, lineWidth: strokeWidth)
+
+            let monitorCenterX = externalRect.midX
+            let footHeight: CGFloat = 1.1
+            let footTopY = externalRect.maxY + standHeight - footHeight
+            var neck = Path()
+            neck.move(to: CGPoint(x: monitorCenterX - 1.1, y: externalRect.maxY))
+            neck.addLine(to: CGPoint(x: monitorCenterX + 1.1, y: externalRect.maxY))
+            neck.addLine(to: CGPoint(x: monitorCenterX + 1.5, y: footTopY + 0.2))
+            neck.addLine(to: CGPoint(x: monitorCenterX - 1.5, y: footTopY + 0.2))
+            neck.closeSubpath()
+
+            let foot = Path(
+                roundedRect: CGRect(
+                    x: monitorCenterX - 3.1,
+                    y: footTopY,
+                    width: 6.2,
+                    height: footHeight
+                ),
+                cornerRadius: footHeight / 2,
+                style: .continuous
             )
+            context.fill(neck.union(foot), with: .foreground)
+
+            // Built-in MacBook: single-path solid silhouette (screen + flush base deck) so translucent states stay uniform.
+            let screenPath = Path(
+                roundedRect: laptopScreenRect,
+                cornerRadii: RectangleCornerRadii(
+                    topLeading: 1.3,
+                    bottomLeading: 0.2,
+                    bottomTrailing: 0.2,
+                    topTrailing: 1.3
+                ),
+                style: .continuous
+            )
+            let basePath = Path(
+                roundedRect: laptopBaseRect,
+                cornerRadii: RectangleCornerRadii(
+                    topLeading: 0.3,
+                    bottomLeading: 0.7,
+                    bottomTrailing: 0.7,
+                    topTrailing: 0.3
+                ),
+                style: .continuous
+            )
+            context.fill(screenPath.union(basePath), with: .foreground)
         }
-        .frame(width: 24, height: 18)
+        .frame(width: 28, height: 19)
+    }
+
+    private func snap(_ value: CGFloat) -> CGFloat {
+        (value * 2).rounded() / 2
     }
 }
