@@ -17,8 +17,6 @@ struct PopoverView: View {
     var body: some View {
         let isAutoSyncActive = displayManager.isAutoBrightnessSyncActive
         VStack(alignment: .leading, spacing: 12) {
-            header
-
             if !keyTap.hasAccessibilityPermission {
                 accessibilityBanner
             }
@@ -77,44 +75,6 @@ struct PopoverView: View {
             loginItemStatus = SMAppService.mainApp.status
             loginItemError = nil
         }
-    }
-
-    private var header: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "sun.max.fill")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 16, alignment: .center)
-
-            Text("Lux")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.45)) {
-                    refreshRotation += 360
-                }
-                displayManager.refreshDisplaysManually()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .rotationEffect(.degrees(refreshRotation))
-                    .foregroundStyle(isRefreshHovered ? .primary : .secondary)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle()
-                            .fill(Color.primary.opacity(isRefreshHovered ? 0.10 : 0))
-                    )
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .onHover { isRefreshHovered = $0 }
-            .help("Refresh displays")
-            .accessibilityLabel("Refresh displays")
-        }
-        .padding(.horizontal, 2)
     }
 
     private var accessibilityBanner: some View {
@@ -269,26 +229,50 @@ struct PopoverView: View {
     }
 
     private var footerRow: some View {
-        Button {
-            onQuit()
-        } label: {
-            HStack {
+        HStack(spacing: 8) {
+            Button {
+                onQuit()
+            } label: {
                 Text("Quit Lux")
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(isQuitHovered ? .primary : .secondary)
-                Spacer()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(isQuitHovered ? 0.08 : 0))
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(isQuitHovered ? 0.08 : 0))
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .onHover { isQuitHovered = $0 }
+            .padding(.leading, -8)
+
+            Spacer()
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    refreshRotation += 360
+                }
+                displayManager.refreshDisplaysManually()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .rotationEffect(.degrees(refreshRotation))
+                    .foregroundStyle(isRefreshHovered ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(isRefreshHovered ? 0.10 : 0))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isRefreshHovered = $0 }
+            .help("Refresh displays")
+            .accessibilityLabel("Refresh displays")
         }
-        .buttonStyle(.plain)
-        .onHover { isQuitHovered = $0 }
-        .padding(.horizontal, -6)
+        .padding(.horizontal, 2)
     }
 
     private var autoBrightnessStatusHint: String? {
